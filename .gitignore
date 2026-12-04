@@ -1,0 +1,32 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / editor
+.vscode/
+.idea/
+.cursor/
+*.swp
+*.swo
+*~
+
+# Secrets
+.env
+.env.local
+.env.production
+*.pem
+*.key
+credentials.*
+
+# Rust
+target/
+
+# Node
+node_modules/
+
+# Tauri
+crates/tern-app/gen/
+
+# Tern
+*.tern-part
