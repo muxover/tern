@@ -49,7 +49,7 @@ Tern contacts two places: TeraBox's servers, to do what you ask, and `api.github
 
 | Version | Date | Notes |
 |---------|------|-------|
-| v0.1.0 | RELEASE_DATE | [First flight](../release-notes/v0.1.0.md) |
+| v0.1.0 | 2026-12-04 | [First flight](../release-notes/v0.1.0.md) |
 
 The full history is in the [CHANGELOG](../CHANGELOG.md).
 
