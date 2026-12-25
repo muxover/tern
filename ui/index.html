@@ -10,7 +10,8 @@
 <body>
   <div class="busy" id="busy" role="progressbar" aria-label="Working" hidden></div>
   <svg width="0" height="0" class="sprite" aria-hidden="true">
-    <!-- Provisional mark until the logo is chosen. -->
+    <symbol id="i-settings" viewBox="0 0 20 20"><path d="M3 6h7m4 0h3M3 14h3m4 0h7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="12" cy="6" r="2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="14" r="2" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 20 20"><path d="M2.5 10S5.2 4.8 10 4.8 17.5 10 17.5 10 14.8 15.2 10 15.2 2.5 10 2.5 10Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10" cy="10" r="2.3" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
     <symbol id="i-tern" viewBox="180 420 664 360"><path d="M196 476c104-60 206-62 304 6l12 9 12-9c98-68 200-66 304-6-112-10-198 30-262 120l-54 78-54-78c-64-90-150-130-262-120Z" fill="currentColor"/><path d="M512 672l-38 92 38-30 38 30-38-92Z" fill="currentColor"/></symbol>
     <symbol id="i-app" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="224" fill="var(--accent)"/><path d="M196 476c104-60 206-62 304 6l12 9 12-9c98-68 200-66 304-6-112-10-198 30-262 120l-54 78-54-78c-64-90-150-130-262-120Z" fill="#fff"/><path d="M512 672l-38 92 38-30 38 30-38-92Z" fill="#fff"/></symbol>
     <symbol id="i-back" viewBox="0 0 20 20"><path d="M16 10H4m0 0 5-5m-5 5 5 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -90,6 +91,7 @@
           <div class="storage-label"><span>Storage</span><span id="storage-text"></span></div>
           <div class="bar"><div class="fill" id="storage-fill"></div></div>
         </div>
+        <button class="nav-item nav-quiet" data-nav="settings"><svg><use href="#i-settings"/></svg><span>Settings</span></button>
         <button class="nav-item nav-quiet" id="check"><svg><use href="#i-pulse"/></svg><span>Check Connection</span></button>
         <button class="nav-item nav-quiet" id="sign-out"><svg><use href="#i-signout"/></svg><span>Sign Out</span></button>
       </div>
@@ -175,8 +177,58 @@
       </div>
       <div class="jobs" id="jobs"></div>
     </section>
+
+    <section class="pane pane-settings" aria-label="Settings">
+      <div class="toolbar"><h2>Settings</h2></div>
+      <div class="settings">
+        <h3>Transfers</h3>
+        <div class="setting">
+          <div><strong>Download Folder</strong><small id="set-folder-text"></small></div>
+          <div class="actions">
+            <button class="btn" id="set-folder-clear">Ask Every Time</button>
+            <button class="btn" id="set-folder">Choose</button>
+          </div>
+        </div>
+        <div class="setting">
+          <div><strong>Files at Once</strong><small>How many files of one transfer move side by side.</small></div>
+          <button class="btn" id="set-files" aria-haspopup="menu"><span></span><svg class="caret"><use href="#i-down"/></svg></button>
+        </div>
+        <div class="setting">
+          <div><strong>Upload Speed</strong><small>A limit keeps part of a slow connection free for everything else.</small></div>
+          <button class="btn" id="set-speed" aria-haspopup="menu"><span></span><svg class="caret"><use href="#i-down"/></svg></button>
+        </div>
+        <label class="setting">
+          <div><strong>Keep Transferring When Closed</strong><small>Tern waits in the tray and closes when the transfers finish. When off, they continue the next time you open Tern.</small></div>
+          <input type="checkbox" role="switch" class="switch" id="set-tray">
+        </label>
+        <label class="setting">
+          <div><strong>Notifications</strong><small>When a long transfer ends while you are in another window.</small></div>
+          <input type="checkbox" role="switch" class="switch" id="set-notify">
+        </label>
+        <h3>Appearance</h3>
+        <div class="setting">
+          <div><strong>Theme</strong><small>The accent color always follows Windows.</small></div>
+          <button class="btn" id="set-theme" aria-haspopup="menu"><span></span><svg class="caret"><use href="#i-down"/></svg></button>
+        </div>
+        <h3>About</h3>
+        <div class="setting">
+          <div><strong id="set-version">Tern</strong><small>Tern looks for a new version once a day and asks before installing it.</small></div>
+          <button class="btn" id="set-update">Check for Updates</button>
+        </div>
+      </div>
+    </section>
   </main>
 
+  <div class="look" id="look" role="dialog" aria-modal="true" aria-labelledby="look-name" hidden>
+    <div class="look-bar">
+      <button class="btn btn-icon btn-subtle" id="look-prev" aria-label="Previous" title="Previous (Left)"><svg><use href="#i-back"/></svg></button>
+      <button class="btn btn-icon btn-subtle" id="look-next" aria-label="Next" title="Next (Right)"><svg><use href="#i-forward"/></svg></button>
+      <div class="look-title"><strong id="look-name"></strong><small id="look-info"></small></div>
+      <button class="btn" id="look-download"><svg><use href="#i-download"/></svg><span>Download</span></button>
+      <button class="btn btn-icon btn-subtle" id="look-close" aria-label="Close" title="Close (Esc)"><svg><use href="#i-x"/></svg></button>
+    </div>
+    <div class="look-body" id="look-body"></div>
+  </div>
   <div class="scrim" id="scrim" hidden></div>
   <div class="dialog" id="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" hidden>
     <h2 id="dialog-title"></h2>

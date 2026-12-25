@@ -1,31 +1,44 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tern_core::{Cancel, Client, Entry, Error, Progress};
+use tern_core::{Cancel, Client, Entry, Error, Progress, Uploaded};
 use tokio::sync::mpsc;
 
-// Small files spend most of their time on per-file requests, so two go at once.
-const PARALLEL_FILES: usize = 2;
+pub const FILE: &str = "queue.json";
+// A job that ran this long is worth a notification when it ends.
+const BIG_JOB: Duration = Duration::from_secs(30);
+// How long quitting waits for transfers to write down where they stopped.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
+const SAVE_DELAY: Duration = Duration::from_millis(300);
 // Finished transfers leave the list on their own after this; failed ones stay until dealt with.
 const KEEP_DONE: Duration = Duration::from_secs(60);
 // Failed files get one more pass at the end of a job, after the line has had a moment.
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
 	Upload,
 	Download,
 }
 
-#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+// What to do with files whose name is taken by a different file on TeraBox.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Clash {
+	Skip,
+	Keep,
+	Replace,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum JobState {
 	Queued,
@@ -35,9 +48,17 @@ pub enum JobState {
 	Failed,
 	Cancelled,
 	Paused,
+	// Waiting for the person to choose what happens to names already taken.
+	Asking,
 }
 
-#[derive(Clone, Serialize)]
+impl JobState {
+	fn busy(self) -> bool {
+		matches!(self, JobState::Preparing | JobState::Running | JobState::Asking)
+	}
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
 	id: u64,
@@ -56,16 +77,62 @@ pub struct Job {
 	failed: u32,
 	error: Option<String>,
 	retrying: bool,
+	clashes: u32,
+	clash_name: Option<String>,
 }
 
-#[derive(Clone)]
+impl Job {
+	fn new(direction: Direction, name: String, destination: String) -> Self {
+		Job {
+			id: 0,
+			direction,
+			name,
+			destination,
+			state: JobState::Queued,
+			done: 0,
+			total: 0,
+			files_done: 0,
+			files_total: 0,
+			skipped: 0,
+			skipped_bytes: 0,
+			failed: 0,
+			error: None,
+			retrying: false,
+			clashes: 0,
+			clash_name: None,
+		}
+	}
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 enum Work {
 	Upload { local: PathBuf, remote_dir: String },
-	Download { entry: Entry, local_dir: PathBuf },
+	Download { entry: Box<Entry>, local_dir: PathBuf },
+}
+
+// What a job has to remember between runs, and between one start of Tern and the next.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Memory {
+	// The answer about taken names, so it is asked once per job.
+	clash: Option<Clash>,
+	// Files sent under a new name. Their own name still looks taken, so without this they would go twice.
+	landed: Vec<String>,
+	// Downloads begun and not finished, so Cancel can clear their part files.
+	parts: Vec<(PathBuf, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+	job: Job,
+	work: Work,
+	memory: Memory,
 }
 
 struct Slot {
 	job: Job,
+	memory: Memory,
+	// Loaded from the last run and waiting for the session.
+	held: bool,
 	cancel: Cancel,
 	// Kept so a failed job can run again; finished files are skipped on the second run.
 	work: Work,
@@ -82,6 +149,10 @@ struct Inner {
 	uploads: OnceLock<mpsc::UnboundedSender<u64>>,
 	downloads: OnceLock<mpsc::UnboundedSender<u64>>,
 	last_emit: Mutex<Option<Instant>>,
+	saving: AtomicBool,
+	// Set while quitting: the queue on disk is final.
+	frozen: AtomicBool,
+	disk: Mutex<()>,
 }
 
 #[derive(Default, Clone)]
@@ -100,13 +171,12 @@ impl Transfers {
 			let name = file_name(&local);
 			self.push(
 				app,
-				Direction::Upload,
-				name,
-				remote_dir.clone(),
+				Job::new(Direction::Upload, name, remote_dir.clone()),
 				Work::Upload {
 					local,
 					remote_dir: remote_dir.clone(),
 				},
+				Memory::default(),
 			);
 		}
 	}
@@ -117,13 +187,12 @@ impl Transfers {
 			let name = entry.name.clone();
 			self.push(
 				app,
-				Direction::Download,
-				name,
-				destination.clone(),
+				Job::new(Direction::Download, name, destination.clone()),
 				Work::Download {
-					entry,
+					entry: Box::new(entry),
 					local_dir: local_dir.clone(),
 				},
+				Memory::default(),
 			);
 		}
 	}
@@ -132,14 +201,125 @@ impl Transfers {
 		self.slots().iter().map(|s| s.job.clone()).collect()
 	}
 
+	// Jobs that are running or about to.
+	pub fn active(&self) -> usize {
+		self.slots()
+			.iter()
+			.filter(|s| s.job.state.busy() || (s.job.state == JobState::Queued && !s.held))
+			.count()
+	}
+
+	// Brings back the queue of the last run. Nothing starts until `release`.
+	pub fn load(&self, app: &AppHandle) {
+		let saved = crate::store::file(app, FILE)
+			.map_err(|e| e.to_string())
+			.and_then(|p| crate::store::load::<Vec<Saved>>(&p).map_err(|e| e.to_string()));
+		let saved = match saved {
+			Ok(s) => s.unwrap_or_default(),
+			Err(e) => {
+				eprintln!("Tern: could not read the saved transfers: {e}");
+				return;
+			}
+		};
+		let mut slots = self.slots();
+		for Saved { mut job, work, memory } in saved {
+			job.id = self.inner.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+			slots.push(Slot {
+				job,
+				memory,
+				held: true,
+				cancel: Cancel::default(),
+				work,
+				orphan: false,
+				pausing: false,
+			});
+		}
+	}
+
+	// The session is up. After a fresh sign-in the account may be a different one, so saved jobs wait
+	// for Resume instead of starting by themselves.
+	pub fn release(&self, app: &AppHandle, same_account: bool) {
+		let mut ready = Vec::new();
+		for slot in self.slots().iter_mut().filter(|s| s.held) {
+			slot.held = false;
+			if slot.job.state == JobState::Queued {
+				if same_account {
+					ready.push((slot.job.id, slot.job.direction));
+				} else {
+					slot.job.state = JobState::Paused;
+				}
+			}
+		}
+		for (id, direction) in ready {
+			self.send(app, id, direction);
+		}
+		self.emit(app, true);
+	}
+
+	pub fn resolve(&self, app: &AppHandle, id: u64, clash: Clash) {
+		if let Some(slot) = self.slots().iter_mut().find(|s| s.job.id == id) {
+			slot.memory.clash = Some(clash);
+		}
+		self.emit(app, true);
+	}
+
+	// Saves the queue, then stops everything in a way that can continue.
+	pub async fn shut_down(&self, app: &AppHandle) {
+		self.save_now(app);
+		self.inner.frozen.store(true, Ordering::SeqCst);
+		for slot in self.slots().iter_mut().filter(|s| s.job.state.busy()) {
+			slot.pausing = true;
+			slot.cancel.cancel();
+		}
+		let start = Instant::now();
+		while start.elapsed() < SHUTDOWN_WAIT && self.slots().iter().any(|s| s.job.state.busy()) {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}
+
+	// Undoes `shut_down` when Tern stays open after all.
+	pub fn wake(&self, app: &AppHandle) {
+		self.inner.frozen.store(false, Ordering::SeqCst);
+		self.emit(app, true);
+	}
+
+	fn save_soon(&self, app: &AppHandle) {
+		if self.inner.saving.swap(true, Ordering::SeqCst) {
+			return;
+		}
+		let (this, app) = (self.clone(), app.clone());
+		tauri::async_runtime::spawn(async move {
+			tokio::time::sleep(SAVE_DELAY).await;
+			this.inner.saving.store(false, Ordering::SeqCst);
+			this.save_now(&app);
+		});
+	}
+
+	fn save_now(&self, app: &AppHandle) {
+		let _turn = self.inner.disk.lock().unwrap_or_else(|p| p.into_inner());
+		if self.inner.frozen.load(Ordering::SeqCst) {
+			return;
+		}
+		let queue: Vec<Saved> = self.slots().iter().filter_map(to_save).collect();
+		let result = crate::store::file(app, FILE)
+			.map_err(|e| e.to_string())
+			.and_then(|p| crate::store::save(&p, &queue).map_err(|e| e.to_string()));
+		if let Err(e) = result {
+			eprintln!("Tern: could not save the transfers: {e}");
+		}
+	}
+
 	pub async fn cancel(&self, app: &AppHandle, id: u64) {
+		let mut parts = Vec::new();
 		if let Some(slot) = self.slots().iter_mut().find(|s| s.job.id == id) {
 			slot.cancel.cancel();
 			slot.pausing = false;
 			if matches!(slot.job.state, JobState::Queued | JobState::Paused) {
 				slot.job.state = JobState::Cancelled;
+				parts = std::mem::take(&mut slot.memory.parts);
 			}
 		}
+		remove_parts(parts).await;
 		self.emit(app, true);
 	}
 
@@ -149,7 +329,7 @@ impl Transfers {
 		if let Some(slot) = self.slots().iter_mut().find(|s| s.job.id == id) {
 			match slot.job.state {
 				JobState::Queued => slot.job.state = JobState::Paused,
-				JobState::Preparing | JobState::Running => {
+				JobState::Preparing | JobState::Running | JobState::Asking => {
 					slot.pausing = true;
 					slot.cancel.cancel();
 				}
@@ -161,7 +341,7 @@ impl Transfers {
 
 	// Runs a failed or cancelled job again from the start; what already arrived is skipped.
 	pub async fn retry(&self, app: &AppHandle, id: u64) {
-		let work = {
+		let old = {
 			let mut slots = self.slots();
 			let Some(i) = slots.iter().position(|s| s.job.id == id) else {
 				return;
@@ -175,56 +355,66 @@ impl Transfers {
 			}
 			slots.remove(i)
 		};
-		let (direction, name, destination) = (work.job.direction, work.job.name, work.job.destination);
-		self.push(app, direction, name, destination, work.work);
+		self.push(
+			app,
+			Job::new(old.job.direction, old.job.name, old.job.destination),
+			old.work,
+			old.memory,
+		);
 	}
 
 	// Signing out stops everything and forgets it all. A transfer still running is hidden now
 	// and dropped the moment it stops, so nothing of the old account can run again.
 	pub async fn cancel_all(&self, app: &AppHandle) {
+		let mut parts = Vec::new();
 		{
 			let mut slots = self.slots();
 			for slot in slots.iter_mut() {
 				slot.cancel.cancel();
 				slot.orphan = true;
+				slot.pausing = false;
+				if !slot.job.state.busy() {
+					parts.append(&mut slot.memory.parts);
+				}
 			}
-			slots.retain(|s| matches!(s.job.state, JobState::Preparing | JobState::Running));
+			slots.retain(|s| s.job.state.busy());
 		}
+		remove_parts(parts).await;
 		self.emit(app, true);
 	}
 
 	pub async fn clear_finished(&self, app: &AppHandle) {
-		self.slots()
-			.retain(|s| matches!(s.job.state, JobState::Queued | JobState::Preparing | JobState::Running));
+		let mut parts = Vec::new();
+		self.slots().retain_mut(|s| {
+			let keep = !matches!(s.job.state, JobState::Done | JobState::Failed | JobState::Cancelled);
+			if !keep {
+				parts.append(&mut s.memory.parts);
+			}
+			keep
+		});
+		remove_parts(parts).await;
 		self.emit(app, true);
 	}
 
-	fn push(&self, app: &AppHandle, direction: Direction, name: String, destination: String, work: Work) {
+	fn push(&self, app: &AppHandle, mut job: Job, work: Work, memory: Memory) {
 		let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-		let job = Job {
-			id,
-			direction,
-			name,
-			destination,
-			state: JobState::Queued,
-			done: 0,
-			total: 0,
-			files_done: 0,
-			files_total: 0,
-			skipped: 0,
-			skipped_bytes: 0,
-			failed: 0,
-			error: None,
-			retrying: false,
-		};
+		job.id = id;
+		let direction = job.direction;
 		self.slots().push(Slot {
 			job,
+			memory,
+			held: false,
 			cancel: Cancel::default(),
 			work,
 			orphan: false,
 			pausing: false,
 		});
-		// Uploads and downloads have their own lane, so one never waits for the other.
+		self.send(app, id, direction);
+		self.emit(app, true);
+	}
+
+	// Uploads and downloads have their own lane, so one never waits for the other.
+	fn send(&self, app: &AppHandle, id: u64, direction: Direction) {
 		let lane = match direction {
 			Direction::Upload => &self.inner.uploads,
 			Direction::Download => &self.inner.downloads,
@@ -236,7 +426,6 @@ impl Transfers {
 				j.error = Some("The transfer queue stopped. Restart Tern.".into());
 			});
 		}
-		self.emit(app, true);
 	}
 
 	fn start_worker(&self, app: AppHandle) -> mpsc::UnboundedSender<u64> {
@@ -273,7 +462,9 @@ impl Transfers {
 		};
 
 		// A signed-out answer mid-job reconnects and runs the job again; what already arrived is skipped.
+		let started = Instant::now();
 		let mut reconnects = 0;
+		let mut verified = false;
 		let result = loop {
 			let ctx = Ctx {
 				transfers: self,
@@ -288,7 +479,13 @@ impl Transfers {
 				Work::Download { entry, local_dir } => ctx.download(entry, local_dir).await,
 			};
 			let Err(e) = &result else { break result };
-			if !crate::session::is_session_error(e) || reconnects == MAX_RECONNECTS {
+			// "Need verify" is usually a stale token. Fresh ones get one try; after that it is a captcha
+			// only the person can solve, and more requests would not help.
+			let again = match e {
+				Error::Verify => !std::mem::replace(&mut verified, true),
+				e => crate::session::is_session_error(e) && reconnects < MAX_RECONNECTS,
+			};
+			if !again {
 				break result;
 			}
 			let Some(fresh) = state.session.recover(&client, e).await else {
@@ -309,11 +506,24 @@ impl Transfers {
 		};
 		self.finish(app, id, result);
 		self.slots().retain(|s| !(s.job.id == id && s.orphan));
-		let done = self
-			.slots()
-			.iter()
-			.any(|s| s.job.id == id && s.job.state == JobState::Done);
-		if done {
+		let (state, name, parts) = {
+			let mut slots = self.slots();
+			match slots.iter_mut().find(|s| s.job.id == id) {
+				Some(s) => {
+					let parts = if s.job.state == JobState::Cancelled || s.orphan {
+						std::mem::take(&mut s.memory.parts)
+					} else {
+						Vec::new()
+					};
+					(s.job.state, s.job.name.clone(), parts)
+				}
+				None => return,
+			}
+		};
+		remove_parts(parts).await;
+		self.slots().retain(|s| !(s.job.id == id && s.orphan));
+		self.save_soon(app);
+		if state == JobState::Done {
 			let (this, app) = (self.clone(), app.clone());
 			tauri::async_runtime::spawn(async move {
 				tokio::time::sleep(KEEP_DONE).await;
@@ -321,6 +531,19 @@ impl Transfers {
 				this.emit(&app, true);
 			});
 		}
+		if started.elapsed() >= BIG_JOB && !crate::desktop::in_front(app) {
+			let title = match (state, &work) {
+				(JobState::Done, Work::Upload { .. }) => Some("Upload finished"),
+				(JobState::Done, Work::Download { .. }) => Some("Download finished"),
+				(JobState::Failed, Work::Upload { .. }) => Some("Upload needs a look"),
+				(JobState::Failed, Work::Download { .. }) => Some("Download needs a look"),
+				_ => None,
+			};
+			if let Some(title) = title {
+				crate::desktop::notify(app, title, &name);
+			}
+		}
+		crate::desktop::settled(app);
 	}
 
 	fn finish(&self, app: &AppHandle, id: u64, result: Result<(), Error>) {
@@ -385,6 +608,16 @@ impl Transfers {
 			.filter(|s| !s.orphan)
 			.map(|s| s.job.clone())
 			.collect();
+		if force {
+			self.save_soon(app);
+			let n = self.active();
+			let tip = if n == 1 {
+				"Tern: 1 transfer".to_string()
+			} else {
+				format!("Tern: {n} transfers")
+			};
+			crate::desktop::set_busy(app, n > 0, &tip);
+		}
 		if let Err(e) = app.emit("transfers", jobs) {
 			eprintln!("could not send transfer update: {e}");
 		}
@@ -415,14 +648,17 @@ fn retryable(e: &Error) -> bool {
 		Error::Http(_)
 			| Error::BadResponse { .. }
 			| Error::Api {
-				errno: 2 | 31023 | 31024 | 31064 | 31208,
+				errno: 2 | 31023 | 31024 | 31064 | 31208 | 31233,
 				..
 			}
 	)
 }
 
 fn fatal(e: &Error) -> bool {
-	matches!(e, Error::Cancelled | Error::SignedOut | Error::TokenMissing(_))
+	matches!(
+		e,
+		Error::Cancelled | Error::SignedOut | Error::TokenMissing(_) | Error::Verify
+	)
 }
 
 struct Ctx<'a> {
@@ -465,8 +701,89 @@ impl Ctx<'_> {
 		self.transfers.emit(self.app, false);
 	}
 
-	fn pausing(&self) -> bool {
-		self.transfers.slots().iter().any(|s| s.job.id == self.id && s.pausing)
+	fn memory<T>(&self, f: impl FnOnce(&mut Memory) -> T) -> Option<T> {
+		let mut slots = self.transfers.slots();
+		slots.iter_mut().find(|s| s.job.id == self.id).map(|s| f(&mut s.memory))
+	}
+
+	fn at_once(&self) -> usize {
+		self.app.state::<crate::AppState>().settings().at_once()
+	}
+
+	// Holds the job until the person has chosen what to do with `count` taken names.
+	async fn ask(&self, count: usize, name: &str) -> Result<Clash, Error> {
+		if let Some(clash) = self.memory(|m| m.clash).flatten() {
+			return Ok(clash);
+		}
+		self.transfers.update(self.id, |j| {
+			j.state = JobState::Asking;
+			j.clashes = count as u32;
+			j.clash_name = Some(name.to_string());
+		});
+		self.transfers.emit(self.app, true);
+		if crate::desktop::hidden(self.app) {
+			crate::desktop::show(self.app);
+		}
+		loop {
+			self.check_cancel()?;
+			if let Some(clash) = self.memory(|m| m.clash).flatten() {
+				self.transfers.update(self.id, |j| j.state = JobState::Running);
+				self.transfers.emit(self.app, true);
+				return Ok(clash);
+			}
+			tokio::time::sleep(Duration::from_millis(150)).await;
+		}
+	}
+
+	fn count_skipped(&self, size: u64) {
+		self.done.fetch_add(size as i64, Ordering::SeqCst);
+		self.set(|j| {
+			j.skipped += 1;
+			j.skipped_bytes += size;
+			j.files_done += 1;
+			j.done = self.done.load(Ordering::SeqCst).max(0) as u64;
+		});
+	}
+
+	// The new copy is on TeraBox under a spare name. Only now does the old one go to the Trash and the
+	// new one take its name, so there is never a moment without a good copy.
+	async fn replace(&self, new: Option<Entry>, old: &Entry, parent: &str) -> Result<(), Error> {
+		let refused = |message: &str| Error::Api {
+			call: "replace",
+			errno: -1,
+			message: message.to_string(),
+		};
+		let new = new.ok_or_else(|| refused("TeraBox did not say where the new copy is; both files were kept"))?;
+		let mut tries = 0;
+		loop {
+			match self.replace_once(&new, old, parent).await {
+				Ok(()) => return Ok(()),
+				Err(e) if fatal(&e) => return Err(e),
+				Err(e) if tries == 2 => return Err(refused(&format!("both files were kept: {e}"))),
+				Err(_) => {
+					tries += 1;
+					tokio::time::sleep(RETRY_PAUSE).await;
+				}
+			}
+		}
+	}
+
+	async fn replace_once(&self, new: &Entry, old: &Entry, parent: &str) -> Result<(), Error> {
+		let now = self.client.list(parent).await?;
+		let Some(sent) = now.iter().find(|e| e.fs_id == new.fs_id) else {
+			return Err(Error::Api {
+				call: "replace",
+				errno: -9,
+				message: "the new copy is not in the folder yet".into(),
+			});
+		};
+		if sent.name == old.name {
+			return Ok(());
+		}
+		if now.iter().any(|e| e.fs_id == old.fs_id && e.path == old.path) {
+			self.client.delete(std::slice::from_ref(&old.path)).await?;
+		}
+		self.client.rename(&sent.path, &old.name).await
 	}
 
 	fn check_cancel(&self) -> Result<(), Error> {
@@ -514,25 +831,41 @@ impl Ctx<'_> {
 		for file in &plan.files {
 			let remote_path = join_remote(remote_dir, &file.relative);
 			let (parent, name) = split_remote(&remote_path);
-			let already = self
+			let there = self
 				.listing(&mut listings, &parent)
 				.await?
 				.iter()
-				.any(|e| !e.is_dir && e.name == name && e.size == file.size);
-			if already {
-				self.done.fetch_add(file.size as i64, Ordering::SeqCst);
-				self.set(|j| {
-					j.skipped += 1;
-					j.skipped_bytes += file.size;
-					j.files_done += 1;
-					j.done = self.done.load(Ordering::SeqCst).max(0) as u64;
-				});
+				.find(|e| !e.is_dir && e.name == name)
+				.cloned();
+			let landed = self.memory(|m| m.landed.contains(&remote_path)).unwrap_or(false);
+			if landed || there.as_ref().is_some_and(|e| e.size == file.size) {
+				self.count_skipped(file.size);
 			} else {
-				todo.push((file, remote_path, parent));
+				todo.push(Send {
+					file,
+					remote_path,
+					parent,
+					old: there,
+				});
 			}
 		}
 
-		let mut failed = self.send_files(&todo).await?;
+		// A different file has the name: that is the person's call, asked once for the whole job.
+		let taken: Vec<&Entry> = todo.iter().filter_map(|t| t.old.as_ref()).collect();
+		let clash = match taken.first() {
+			Some(first) => self.ask(taken.len(), &first.name).await?,
+			None => Clash::Keep,
+		};
+		if clash == Clash::Skip {
+			todo.retain(|t| {
+				if t.old.is_some() {
+					self.count_skipped(t.file.size);
+				}
+				t.old.is_none()
+			});
+		}
+
+		let mut failed = self.send_files(&todo, clash).await?;
 		if !failed.is_empty() {
 			self.set(|j| j.retrying = true);
 			tokio::select! {
@@ -541,10 +874,10 @@ impl Ctx<'_> {
 			}
 			let again: Vec<_> = todo
 				.iter()
-				.filter(|(f, _, _)| failed.iter().any(|(p, _)| p == &f.path))
+				.filter(|t| failed.iter().any(|(p, _)| p == &t.file.path))
 				.cloned()
 				.collect();
-			failed = self.send_files(&again).await?;
+			failed = self.send_files(&again, clash).await?;
 			self.set(|j| j.retrying = false);
 		}
 		if let Some((path, e)) = failed.first() {
@@ -559,11 +892,13 @@ impl Ctx<'_> {
 		Ok(())
 	}
 
-	async fn send_one<'f>(
-		&self,
-		item: &'f (&'f PlannedFile, String, String),
-	) -> (&'f PlannedFile, &'f String, Result<tern_core::Uploaded, Error>) {
-		let (file, remote_path, parent) = item;
+	async fn send_one<'f>(&self, item: &'f Send<'f>, clash: Clash) -> (&'f PlannedFile, &'f String, Result<(), Error>) {
+		let Send {
+			file,
+			remote_path,
+			parent,
+			old,
+		} = item;
 		if self.cancel.is_cancelled() {
 			return (file, parent, Err(Error::Cancelled));
 		}
@@ -571,28 +906,43 @@ impl Ctx<'_> {
 			ctx: self,
 			last: AtomicI64::new(0),
 		};
-		let result = self
+		let sent = self
 			.client
 			.upload(&file.path, remote_path, &reporter, self.cancel)
 			.await;
+		let result = match (sent, old) {
+			(Err(e), _) => Err(e),
+			(Ok(Uploaded::Sent(new)), Some(old)) if clash == Clash::Replace => {
+				self.replace(Some(new), old, parent).await
+			}
+			(Ok(Uploaded::AlreadyOnServer(new)), Some(old)) if clash == Clash::Replace => {
+				self.replace(new, old, parent).await
+			}
+			(Ok(_), Some(_)) => {
+				self.memory(|m| m.landed.push(remote_path.clone()));
+				self.transfers.save_soon(self.app);
+				Ok(())
+			}
+			(Ok(_), None) => Ok(()),
+		};
 		reporter.settle(if result.is_ok() { file.size } else { 0 });
 		(file, parent, result)
 	}
 
 	// Sends files a few at a time; returns the ones that failed for a reason worth retrying later.
-	async fn send_files(&self, files: &[(&PlannedFile, String, String)]) -> Result<Vec<(PathBuf, Error)>, Error> {
+	async fn send_files(&self, files: &[Send<'_>], clash: Clash) -> Result<Vec<(PathBuf, Error)>, Error> {
 		let mut queue = files.iter();
 		let mut results = FuturesUnordered::new();
-		for item in queue.by_ref().take(PARALLEL_FILES) {
-			results.push(self.send_one(item));
+		for item in queue.by_ref().take(self.at_once()) {
+			results.push(self.send_one(item, clash));
 		}
 		let mut failed = Vec::new();
 		while let Some((file, parent, result)) = results.next().await {
 			if let Some(item) = queue.next() {
-				results.push(self.send_one(item));
+				results.push(self.send_one(item, clash));
 			}
 			match result {
-				Ok(_) => {
+				Ok(()) => {
 					self.set(|j| j.files_done += 1);
 					// Lets an open folder show the new file right away.
 					if let Err(e) = self.app.emit("landed", Landed { dir: parent.clone() }) {
@@ -655,36 +1005,35 @@ impl Ctx<'_> {
 			j.state = JobState::Running;
 		});
 
+		// Names are settled before anything is fetched, so files running side by side can't pick the same one.
 		let mut claimed = HashSet::new();
-		for (file, dest) in &files {
-			self.check_cancel()?;
-			let reporter = Reporter {
-				ctx: self,
-				last: AtomicI64::new(0),
-			};
-			let outcome = match free_dest(dest, file.size, &mut claimed) {
-				None => Err(Error::Exists(dest.clone())),
-				Some(dest) => {
-					let result = self.client.download(file, &dest, &reporter, self.cancel).await;
-					// Cancel throws the half-done file away; Pause keeps it so Resume continues inside it.
-					if matches!(result, Err(Error::Cancelled)) && !self.pausing() {
-						remove_part(&dest, file.fs_id).await;
-					}
-					result
-				}
-			};
+		let files: Vec<(Entry, Option<PathBuf>)> = files
+			.into_iter()
+			.map(|(e, dest)| {
+				let dest = free_dest(&dest, e.size, &mut claimed);
+				(e, dest)
+			})
+			.collect();
+		let mut queue = files.iter();
+		let mut results = FuturesUnordered::new();
+		for (file, dest) in queue.by_ref().take(self.at_once()) {
+			results.push(self.fetch_one(file, dest.as_deref()));
+		}
+		while let Some((file, outcome)) = results.next().await {
 			match outcome {
-				Ok(()) => reporter.settle(file.size),
-				Err(Error::Exists(_)) => {
-					reporter.settle(file.size);
-					self.set(|j| {
-						j.skipped += 1;
-						j.skipped_bytes += file.size;
-					});
+				Ok(true) => {}
+				Ok(false) => self.set(|j| {
+					j.skipped += 1;
+					j.skipped_bytes += file.size;
+				}),
+				Err(e) if fatal(&e) => {
+					// The others are stopping too; let them note how far they got.
+					if matches!(e, Error::Cancelled) {
+						while results.next().await.is_some() {}
+					}
+					return Err(e);
 				}
-				Err(e) if fatal(&e) => return Err(e),
 				Err(e) => {
-					reporter.settle(0);
 					let msg = format!("{}: {}", file.name, friendly(&e));
 					self.set(|j| {
 						j.failed += 1;
@@ -693,17 +1042,79 @@ impl Ctx<'_> {
 				}
 			}
 			self.set(|j| j.files_done += 1);
+			if let Some((file, dest)) = queue.next() {
+				results.push(self.fetch_one(file, dest.as_deref()));
+			}
 		}
 		Ok(())
 	}
+
+	// False when the file was already there.
+	async fn fetch_one<'f>(&self, file: &'f Entry, dest: Option<&Path>) -> (&'f Entry, Result<bool, Error>) {
+		let reporter = Reporter {
+			ctx: self,
+			last: AtomicI64::new(0),
+		};
+		let Some(dest) = dest else {
+			reporter.settle(file.size);
+			return (file, Ok(false));
+		};
+		let part = (dest.to_path_buf(), file.fs_id);
+		self.memory(|m| {
+			if !m.parts.contains(&part) {
+				m.parts.push(part.clone());
+			}
+		});
+		self.transfers.save_soon(self.app);
+		let result = match self.client.download(file, dest, &reporter, self.cancel).await {
+			Ok(()) => Ok(true),
+			Err(Error::Exists(_)) => Ok(false),
+			Err(e) => Err(e),
+		};
+		if result.is_ok() {
+			self.memory(|m| m.parts.retain(|p| p != &part));
+			reporter.settle(file.size);
+		} else if !matches!(result, Err(Error::Cancelled)) {
+			reporter.settle(0);
+		}
+		(file, result)
+	}
 }
 
-async fn remove_part(dest: &Path, fs_id: u64) {
-	let part = tern_core::part_path(dest, fs_id);
-	match tokio::fs::remove_file(&part).await {
-		Ok(()) => {}
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-		Err(e) => eprintln!("Tern: could not remove {}: {e}", part.display()),
+#[derive(Clone)]
+struct Send<'a> {
+	file: &'a PlannedFile,
+	remote_path: String,
+	parent: String,
+	// The different file already under this name.
+	old: Option<Entry>,
+}
+
+// Finished and cancelled jobs are not kept; one that was running starts again next time.
+fn to_save(slot: &Slot) -> Option<Saved> {
+	if slot.orphan || matches!(slot.job.state, JobState::Done | JobState::Cancelled) {
+		return None;
+	}
+	let mut job = slot.job.clone();
+	if job.state.busy() {
+		job.state = if slot.pausing {
+			JobState::Paused
+		} else {
+			JobState::Queued
+		};
+	}
+	Some(Saved {
+		job,
+		work: slot.work.clone(),
+		memory: slot.memory.clone(),
+	})
+}
+
+async fn remove_parts(parts: Vec<(PathBuf, u64)>) {
+	for (dest, fs_id) in parts {
+		if let Err(e) = tern_core::remove_part(&dest, fs_id).await {
+			eprintln!("Tern: could not remove the part of {}: {e}", dest.display());
+		}
 	}
 }
 
@@ -823,9 +1234,6 @@ fn safe_name(name: &str) -> String {
 	}
 }
 
-// Where a downloaded file goes. A file already there with the same size is taken as this one
-// and skipped (None); a different file with the name is never touched, so this one becomes
-// "name (1).ext". Names already given out in this job count as taken.
 // Picks where a download goes. A file of the same size under the name, or under a numbered copy an
 // earlier run made, counts as already downloaded (None). Otherwise the first free name is used, so an
 // existing different file is never touched. Windows ignores case in names, so `claimed` does too.

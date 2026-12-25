@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::Serialize;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PageLoadPayload};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tern_core::{Client, Credentials, Error};
+use tern_core::{Client, Credentials, Endpoints, Error};
 use tokio::sync::Mutex;
 
 // The sign-in window and every API call must present the same browser, or TeraBox drops the session.
@@ -81,7 +81,10 @@ impl Session {
 			return None;
 		}
 		match self.connect(cookies).await {
-			Ok(c) => Some(c),
+			Ok(c) => {
+				self.app.state::<crate::AppState>().transfers.release(&self.app, true);
+				Some(c)
+			}
 			Err(e) => {
 				eprintln!("Tern: the saved session could not connect: {e}");
 				// Offline at startup is not signed out: try again on the next status check.
@@ -104,7 +107,7 @@ impl Session {
 		let client = self.require().await?;
 		match f(client.clone()).await {
 			Ok(v) => Ok(v),
-			Err(e) if is_session_error(&e) => match self.recover(&client, &e).await {
+			Err(e) if is_session_error(&e) || matches!(e, Error::Verify) => match self.recover(&client, &e).await {
 				Some(fresh) => f(fresh).await.map_err(|e| crate::errors::plain(&e)),
 				None => Err(crate::errors::plain(&e)),
 			},
@@ -186,7 +189,7 @@ impl Session {
 			user_agent: USER_AGENT.to_string(),
 		};
 		let epoch = self.epoch.load(Ordering::SeqCst);
-		match Client::connect(cred).await {
+		match Client::connect_with(cred, endpoints()).await {
 			Ok(client) => {
 				let mut slot = self.client.lock().await;
 				if self.epoch.load(Ordering::SeqCst) != epoch {
@@ -224,6 +227,7 @@ impl Session {
 						let _ = w.close();
 					}
 				}
+				self.app.state::<crate::AppState>().transfers.release(&self.app, false);
 				self.notify(true, None);
 			}
 			Err(e) => {
@@ -246,7 +250,24 @@ pub fn is_session_error(e: &Error) -> bool {
 	matches!(e, Error::SignedOut | Error::TokenMissing(_))
 }
 
+// Debug builds can talk to a stand-in server instead of TeraBox, so the whole app can be tested without
+// an account.
+fn endpoints() -> Endpoints {
+	#[cfg(debug_assertions)]
+	if let Some(url) = std::env::var("TERN_MOCK").ok().and_then(|u| u.parse::<url::Url>().ok()) {
+		return Endpoints {
+			web: url.clone(),
+			locate_upload: url,
+		};
+	}
+	Endpoints::default()
+}
+
 fn read_cookies(window: &WebviewWindow) -> String {
+	#[cfg(debug_assertions)]
+	if std::env::var_os("TERN_MOCK").is_some() {
+		return "ndus=mock".into();
+	}
 	let mut seen = Vec::<String>::new();
 	let mut parts = Vec::new();
 	for origin in COOKIE_ORIGINS {

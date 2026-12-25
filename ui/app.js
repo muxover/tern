@@ -31,6 +31,9 @@ const state = {
   loadToken: 0,
 };
 
+// Asked for before anything below runs, so no event can arrive while the rest is still being set up.
+let prefs = await invoke("settings");
+
 // ---------- formatting ----------
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
@@ -203,6 +206,8 @@ function resetSession() {
   $("list").replaceChildren();
   $("trash-list").replaceChildren();
   $("storage").hidden = true;
+  closeLook();
+  dropPictures();
   closeMenu();
   closeContextMenu();
   updateSelectionBar();
@@ -481,7 +486,7 @@ function renderList(animate) {
   state.view.forEach((entry, i) => {
     const kind = kindOf(entry);
     const row = el("div", { class: "row", role: "option", "data-index": String(i), "aria-selected": String(state.selected.has(entry.fs_id)) },
-      el("div", { class: "name" }, icon(kind === "folder" ? "i-folder" : "i-file", `ficon k-${kind}`),
+      el("div", { class: "name" }, picture(entry) ?? icon(kind === "folder" ? "i-folder" : "i-file", `ficon k-${kind}`),
         isSearch(state.dir)
           ? el("div", { class: "stack" }, el("span", { text: entry.name, "data-tip": entry.name }), el("span", { class: "sub", text: parentOf(entry.path) === "/" ? "My Files" : parentOf(entry.path) }))
           : el("span", { text: entry.name, "data-tip": entry.name })),
@@ -492,6 +497,7 @@ function renderList(animate) {
     frag.append(row);
   });
   list.replaceChildren(frag);
+  watchPictures(list);
   if (animate) {
     list.classList.remove("entering");
     void list.offsetWidth;
@@ -577,6 +583,7 @@ function selectIndex(i, { additive = false, range = false } = {}) {
 
 function open(entry) {
   if (entry.is_dir) loadDir(entry.path);
+  else if (lookKind(entry)) quickLook(entry);
   else download([entry]);
 }
 
@@ -616,6 +623,10 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeDialog?.(undefined);
     return;
   }
+  if (!$("look").hidden) {
+    lookKeys(e);
+    return;
+  }
   if (e.key === "Escape" && (!$("ctx").hidden || !$("upload-menu").hidden)) {
     closeMenu();
     closeContextMenu();
@@ -652,6 +663,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Home" || e.key === "End") {
     e.preventDefault();
     selectIndex(e.key === "Home" ? 0 : n - 1, { range: e.shiftKey });
+  } else if (e.key === " " && state.focus >= 0) {
+    e.preventDefault();
+    if (lookKind(state.view[state.focus])) quickLook(state.view[state.focus]);
   } else if (e.key === "Enter" && state.focus >= 0) {
     open(state.view[state.focus]);
   } else if (e.key === "Delete" && state.selected.size) {
@@ -754,6 +768,7 @@ document.addEventListener("contextmenu", (e) => {
     showContextMenu(e.clientX, e.clientY, [
       ...(single?.is_dir ? [{ label: "Open", icon: "i-folder", run: () => open(single) }] : []),
       ...(single && isSearch(state.dir) ? [{ label: "Open Containing Folder", icon: "i-open", run: () => loadDir(parentOf(single.path)) }] : []),
+      ...(single && lookKind(single) ? [{ label: "Quick Look", icon: "i-eye", run: () => quickLook(single) }] : []),
       { label: items.length > 1 ? `Download ${items.length} Items` : "Download", icon: "i-download", run: () => download(items) },
       "-",
       ...(single ? [{ label: "Rename", icon: "i-rename", run: renameSelected }] : []),
@@ -783,6 +798,214 @@ window.addEventListener("blur", () => {
   closeContextMenu();
 });
 
+// ---------- pictures ----------
+
+// Small previews load as rows come into view, a few at a time, and are kept while the list is in use.
+const MAX_PICTURES = 600;
+const PICTURES_AT_ONCE = 4;
+const pictures = new Map();
+const wanted = [];
+let loading = 0;
+
+function picture(entry) {
+  if (!entry.has_thumb || entry.is_dir) return null;
+  const url = pictures.get(entry.fs_id);
+  if (!url) return null;
+  return el("img", { class: "thumb", src: url, alt: "" });
+}
+
+const pictureWatcher = new IntersectionObserver((seen) => {
+  for (const { target, isIntersecting } of seen) {
+    const entry = state.view[Number(target.dataset.index)];
+    if (!entry || !target.isConnected) continue;
+    const at = wanted.indexOf(entry.fs_id);
+    if (isIntersecting && at < 0) wanted.push(entry.fs_id);
+    if (!isIntersecting && at >= 0) wanted.splice(at, 1);
+  }
+  loadPictures();
+}, { root: $("list"), rootMargin: "200px" });
+
+function watchPictures(list) {
+  pictureWatcher.disconnect();
+  wanted.length = 0;
+  for (const row of list.querySelectorAll(".row")) {
+    const entry = state.view[Number(row.dataset.index)];
+    if (entry?.has_thumb && !entry.is_dir && !pictures.has(entry.fs_id)) pictureWatcher.observe(row);
+  }
+}
+
+async function loadPictures() {
+  while (loading < PICTURES_AT_ONCE && wanted.length) {
+    const id = wanted.shift();
+    if (pictures.has(id)) continue;
+    loading++;
+    const gen = state.gen;
+    invoke("thumbnail", { id, large: false })
+      .then((data) => {
+        if (gen !== state.gen) return;
+        pictures.set(id, URL.createObjectURL(new Blob([data])));
+        if (pictures.size > MAX_PICTURES) {
+          const [oldest, url] = pictures.entries().next().value;
+          URL.revokeObjectURL(url);
+          pictures.delete(oldest);
+        }
+        const i = state.view.findIndex((e) => e.fs_id === id);
+        const old = $("list").querySelector(`[data-index="${i}"] .name > .ficon`);
+        const img = i < 0 ? null : picture(state.view[i]);
+        // A picture this window can't show keeps the plain icon.
+        if (old && img) img.decode().then(() => old.isConnected && old.replaceWith(img), () => pictures.set(id, ""));
+      })
+      // An empty entry marks a picture that failed, so it is not asked for again.
+      .catch(() => pictures.set(id, ""))
+      .finally(() => {
+        loading--;
+        loadPictures();
+      });
+  }
+}
+
+function dropPictures() {
+  for (const url of pictures.values()) if (url) URL.revokeObjectURL(url);
+  pictures.clear();
+  wanted.length = 0;
+}
+
+// ---------- quick look ----------
+
+const LOOK = {
+  image: ["jpg", "jpeg", "png", "gif", "webp", "bmp"],
+  pdf: ["pdf"],
+  video: ["mp4", "m4v", "mov", "webm"],
+};
+// Past these sizes the wait is longer than a look is worth; images fall back to TeraBox's own preview.
+const MAX_IMAGE = 30 * 1024 * 1024;
+const MAX_PDF = 100 * 1024 * 1024;
+
+function lookKind(entry) {
+  if (!entry || entry.is_dir) return null;
+  const ext = entry.name.includes(".") ? entry.name.split(".").pop().toLowerCase() : "";
+  const kind = Object.keys(LOOK).find((k) => LOOK[k].includes(ext)) ?? null;
+  if (kind === "pdf" && entry.size > MAX_PDF) return null;
+  if (kind) return kind;
+  return entry.has_thumb && kindOf(entry) === "image" ? "image" : null;
+}
+
+let lookAt = null;
+let lookToken = 0;
+let lookUrl = null;
+
+function quickLook(entry) {
+  const kind = lookKind(entry);
+  if (!kind) return;
+  clearLook();
+  const token = ++lookToken;
+  lookAt = entry.fs_id;
+  $("look").hidden = false;
+  $("look-name").textContent = entry.name;
+  $("look-name").dataset.tip = entry.name;
+  $("look-info").textContent = `${bytes(entry.size)} · ${when(entry.modified)}`;
+  const others = state.view.filter(lookKind).length;
+  $("look-prev").disabled = $("look-next").disabled = others < 2;
+  const body = $("look-body");
+  const spinner = el("span", { class: "spinner", role: "status", "aria-label": "Loading" });
+  const src = `http://preview.localhost/${entry.fs_id}/${encodeURIComponent(entry.name)}`;
+  const failed = (text) => {
+    if (token !== lookToken) return;
+    body.replaceChildren(el("div", { class: "empty" }, icon("i-alert"), el("strong", { text: "No Preview" }), el("span", { text })));
+  };
+  const ready = (node) => {
+    if (token !== lookToken) return;
+    spinner.remove();
+    node.classList.add("ready");
+  };
+
+  if (kind === "image") {
+    const img = el("img", { alt: entry.name });
+    img.onload = () => ready(img);
+    const useThumb = async () => {
+      img.onerror = () => failed("Tern couldn't show this image. Download it to open it in another app.");
+      try {
+        const url = URL.createObjectURL(new Blob([await invoke("thumbnail", { id: entry.fs_id, large: true })]));
+        if (token !== lookToken) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        lookUrl = url;
+        img.src = url;
+      } catch (e) {
+        failed(String(e));
+      }
+    };
+    const ext = entry.name.split(".").pop().toLowerCase();
+    if (LOOK.image.includes(ext) && entry.size <= MAX_IMAGE) {
+      img.onerror = useThumb;
+      img.src = src;
+    } else useThumb();
+    body.replaceChildren(spinner, img);
+  } else if (kind === "video") {
+    const video = el("video", { controls: "", autoplay: "", "aria-label": entry.name });
+    video.onloadeddata = () => ready(video);
+    video.onerror = () => failed("Tern can't play this video. Download it to open it in another app.");
+    video.src = src;
+    body.replaceChildren(spinner, video);
+  } else {
+    const frame = el("iframe", { title: entry.name });
+    frame.onload = () => ready(frame);
+    frame.src = src;
+    body.replaceChildren(spinner, frame);
+  }
+  $("look-close").focus();
+}
+
+function clearLook() {
+  lookToken++;
+  const video = $("look-body").querySelector("video");
+  if (video) {
+    video.onerror = null;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+  $("look-body").replaceChildren();
+  if (lookUrl) URL.revokeObjectURL(lookUrl);
+  lookUrl = null;
+}
+
+function closeLook() {
+  if ($("look").hidden) return;
+  clearLook();
+  $("look").hidden = true;
+  lookAt = null;
+  $("list").focus({ preventScroll: true });
+}
+
+function lookStep(by) {
+  const all = state.view.filter(lookKind);
+  const i = all.findIndex((e) => e.fs_id === lookAt);
+  if (i < 0 || all.length < 2) return;
+  const next = all[(i + by + all.length) % all.length];
+  selectIndex(state.view.indexOf(next));
+  quickLook(next);
+}
+
+function lookKeys(e) {
+  const inVideo = e.target.closest?.("video");
+  if (e.key === "Escape" || (e.key === " " && !inVideo && !e.target.closest?.("button:not(#look-close)"))) {
+    e.preventDefault();
+    closeLook();
+  } else if (!inVideo && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    lookStep(e.key === "ArrowLeft" ? -1 : 1);
+  }
+}
+$("look-close").addEventListener("click", closeLook);
+$("look-prev").addEventListener("click", () => lookStep(-1));
+$("look-next").addEventListener("click", () => lookStep(1));
+$("look-download").addEventListener("click", () => {
+  const entry = state.view.find((e) => e.fs_id === lookAt);
+  if (entry) download([entry]);
+});
+
 // ---------- actions ----------
 
 // A thin line at the top shows an action is working, if it takes longer than a blink.
@@ -795,7 +1018,7 @@ function busy(on) {
   else $("busy").hidden = true;
 }
 
-const QUIET = new Set(["set_upload_limit", "pause_transfer", "open_release", "upload_files", "upload_folder", "download", "cancel_transfer", "retry_transfer", "clear_finished", "reveal"]);
+const QUIET = new Set(["save_settings", "pick_folder", "resolve_clash", "pause_transfer", "upload_files", "upload_folder", "download", "cancel_transfer", "retry_transfer", "clear_finished", "reveal"]);
 
 async function run(command, args) {
   const show = !QUIET.has(command);
@@ -1242,6 +1465,7 @@ function jobDetail(job) {
   const files = job.filesTotal > 1 ? `${job.filesDone} of ${job.filesTotal} files · ` : "";
   switch (job.state) {
     case "queued": return "Waiting";
+    case "asking": return job.clashes === 1 ? `"${job.clashName}" is already there` : `${job.clashes} names are already there`;
     case "preparing": return job.direction === "upload" ? "Reading files" : "Listing files";
     case "running": {
       const rate = trackSpeed(job);
@@ -1304,7 +1528,9 @@ function updateJob(node, job) {
     const actions = node.querySelector(".job-actions");
     const buttons = [];
     const cancel = () => el("button", { class: "btn btn-icon", "aria-label": "Cancel", title: "Cancel", onclick: () => run("cancel_transfer", { id: job.id }) }, icon("i-x"));
-    if (["queued", "preparing", "running"].includes(job.state)) {
+    if (job.state === "asking") {
+      buttons.push(el("button", { class: "btn btn-accent", text: "Choose", onclick: () => askClash(job.id) }), cancel());
+    } else if (["queued", "preparing", "running"].includes(job.state)) {
       const tip = job.direction === "upload" ? "Pause. Finished files stay; the file being sent starts over on Resume." : "Pause. Resume picks up where it stopped.";
       buttons.push(el("button", { class: "btn btn-icon", "aria-label": "Pause", title: tip, onclick: () => run("pause_transfer", { id: job.id }) }, icon("i-pause")), cancel());
     } else if (job.state === "paused") {
@@ -1323,7 +1549,7 @@ function updateJob(node, job) {
       buttons.push(el("button", { class: "btn btn-icon", "aria-label": "Show in Folder", title: "Show in Folder", onclick: () => run("reveal", { path: job.destination }) }, icon("i-open")));
     }
     actions.replaceChildren(...buttons);
-    const glyph = { done: "i-check", failed: "i-alert", cancelled: "i-x", paused: "i-pause" }[job.state] ?? (job.direction === "upload" ? "i-upload" : "i-download");
+    const glyph = { done: "i-check", failed: "i-alert", asking: "i-alert", cancelled: "i-x", paused: "i-pause" }[job.state] ?? (job.direction === "upload" ? "i-upload" : "i-download");
     node.querySelector(".job-icon").replaceChildren(icon(glyph));
   }
   node.querySelector(".job-detail").textContent = jobDetail(job);
@@ -1339,6 +1565,7 @@ listen("transfers", ({ payload }) => {
   for (const id of state.speed.keys()) if (!live.has(id)) state.speed.delete(id);
   for (const id of etaSmooth.keys()) if (!live.has(id)) etaSmooth.delete(id);
   renderJobs();
+  askNextClash();
   const finishedHere = payload.filter((j) => j.direction === "upload" && j.state === "done" && !lastFinished.has(j.id));
   lastFinished = new Set(payload.filter((j) => j.state === "done").map((j) => j.id));
   for (const j of finishedHere) forget(j.destination);
@@ -1375,33 +1602,134 @@ window.addEventListener("focus", () => {
 
 // ---------- upload speed ----------
 
-// A cap on upload speed, in megabits like internet plans are sold. Kept on this PC between runs.
 const SPEEDS = [0, 1, 2, 3, 4, 8, 16];
-function speedLabel(mbps) {
-  return mbps ? `${mbps} Mbps` : "No Limit";
+const speedLabel = (mbps) => (mbps ? `${mbps} Mbps` : "No Limit");
+for (const id of ["upload-speed", "set-speed"]) {
+  $(id).addEventListener("click", (e) => choose(e, SPEEDS, prefs.uploadMbps, speedLabel, (uploadMbps) => savePrefs({ uploadMbps })));
 }
-async function setUploadSpeed(mbps) {
-  localStorage.setItem("uploadMbps", String(mbps));
-  $("upload-speed-text").textContent = `Upload Speed: ${speedLabel(mbps)}`;
-  await run("set_upload_limit", { bytesPerSec: Math.round((mbps * 1_000_000) / 8) });
+
+// ---------- settings ----------
+
+const THEMES = ["system", "light", "dark"];
+const themeLabel = (t) => ({ system: "Follow Windows", light: "Light", dark: "Dark" })[t];
+
+function renderPrefs() {
+  $("set-folder-text").textContent = prefs.downloadDir ?? "Tern asks where to save each download.";
+  $("set-folder-clear").hidden = !prefs.downloadDir;
+  $("set-files").querySelector("span").textContent = String(prefs.filesAtOnce);
+  $("set-speed").querySelector("span").textContent = speedLabel(prefs.uploadMbps);
+  $("upload-speed-text").textContent = `Upload Speed: ${speedLabel(prefs.uploadMbps)}`;
+  $("set-theme").querySelector("span").textContent = themeLabel(prefs.theme);
+  $("set-tray").checked = prefs.keepInTray;
+  $("set-notify").checked = prefs.notify;
 }
-$("upload-speed").addEventListener("click", (e) => {
+
+async function savePrefs(change) {
+  prefs = { ...prefs, ...change };
+  renderPrefs();
+  await run("save_settings", { settings: prefs });
+}
+
+// A menu of values under the button that was pressed, with the current one ticked.
+function choose(e, values, current, label, pick) {
   e.stopPropagation();
-  const current = Number(localStorage.getItem("uploadMbps") ?? 0);
-  const r = $("upload-speed").getBoundingClientRect();
-  showContextMenu(r.left, r.bottom + 4, SPEEDS.map((mbps) => ({
-    label: speedLabel(mbps),
-    icon: mbps === current ? "i-check" : "i-blank",
-    run: () => setUploadSpeed(mbps),
-  })));
+  closeMenu();
+  const r = e.currentTarget.getBoundingClientRect();
+  showContextMenu(r.left, r.bottom + 4, values.map((v) => ({ label: label(v), icon: v === current ? "i-check" : "i-blank", run: () => pick(v) })));
+}
+
+$("set-files").addEventListener("click", (e) => choose(e, [1, 2, 3, 4, 5], prefs.filesAtOnce, String, (filesAtOnce) => savePrefs({ filesAtOnce })));
+$("set-theme").addEventListener("click", (e) => choose(e, THEMES, prefs.theme, themeLabel, (theme) => savePrefs({ theme })));
+$("set-tray").addEventListener("change", (e) => savePrefs({ keepInTray: e.target.checked }));
+$("set-notify").addEventListener("change", (e) => savePrefs({ notify: e.target.checked }));
+$("set-folder-clear").addEventListener("click", () => savePrefs({ downloadDir: null }));
+$("set-folder").addEventListener("click", async () => {
+  const downloadDir = await run("pick_folder");
+  if (downloadDir) savePrefs({ downloadDir });
 });
-setUploadSpeed(SPEEDS.includes(Number(localStorage.getItem("uploadMbps"))) ? Number(localStorage.getItem("uploadMbps")) : 0);
+$("set-update").addEventListener("click", async () => {
+  $("set-update").disabled = true;
+  try {
+    update = await invoke("check_update");
+    renderStatus();
+    if (update) installUpdate();
+    else toast("Tern is up to date", "ok");
+  } catch {
+    toast("Couldn't check for updates. Check your internet, then try again.");
+  } finally {
+    $("set-update").disabled = false;
+  }
+});
+
+// v0.1.0 kept the speed in the window's own storage.
+const oldSpeed = Number(localStorage.getItem("uploadMbps"));
+localStorage.removeItem("uploadMbps");
+if (SPEEDS.includes(oldSpeed) && oldSpeed) savePrefs({ uploadMbps: oldSpeed });
+renderPrefs();
+
+// ---------- names already taken ----------
+
+let clashOpen = false;
+async function askClash(id) {
+  const job = state.jobs.find((j) => j.id === id);
+  if (job?.state !== "asking" || clashOpen) return;
+  clashOpen = true;
+  const one = job.clashes === 1;
+  const choice = await dialog({
+    title: one ? `"${job.clashName}" Is Already There` : `${job.clashes} Names Are Already There`,
+    body: el("p", { text: one
+      ? "TeraBox has a different file with this name. Replace moves that one to Trash once the new one has arrived."
+      : "TeraBox has different files with these names. Replace moves those to Trash once the new ones have arrived." }),
+    actions: [{ label: "Replace", value: "replace" }, { label: "Keep Both", value: "keep", kind: "btn-accent" }, { label: "Skip", value: "skip" }],
+  });
+  clashOpen = false;
+  if (choice) await run("resolve_clash", { id, choice });
+}
+
+// Asks by itself once per job; closing the question leaves a Choose button in Transfers.
+const clashAsked = new Set();
+function askNextClash() {
+  const job = state.jobs.find((j) => j.state === "asking" && !clashAsked.has(j.id));
+  if (!job || !$("dialog").hidden) return;
+  clashAsked.add(job.id);
+  closeLook();
+  askClash(job.id).then(askNextClash);
+}
+
+// ---------- updates ----------
+
+async function installUpdate() {
+  if (!update || !$("dialog").hidden) return;
+  const ok = await dialog({
+    title: `Install Tern ${update.version}?`,
+    body: el("p", { text: "Tern downloads it, closes, and opens again. Transfers continue where they stopped." }),
+    actions: [{ label: "Install", value: true, kind: "btn-accent" }, { label: "Later", value: false }],
+  });
+  if (!ok) return;
+  $("status-text").textContent = "Downloading Update";
+  installing = true;
+  try {
+    await invoke("install_update");
+  } catch (e) {
+    toast(String(e));
+  }
+  installing = false;
+  renderStatus();
+}
+let installing = false;
+listen("update-progress", ({ payload }) => {
+  $("status").hidden = false;
+  $("status-extra").textContent = `${payload}%`;
+  $("status-bar").hidden = false;
+  $("status-fill").style.transform = `scaleX(${payload / 100})`;
+});
 
 // ---------- status ----------
 
 // One place in the sidebar says what Tern is doing: offline, transferring, paused, failed, or an update.
 let update = null;
 function renderStatus() {
+  if (installing) return;
   const jobs = state.jobs.filter((j) => j);
   const active = jobs.filter((j) => ["queued", "preparing", "running"].includes(j.state));
   const paused = jobs.filter((j) => j.state === "paused");
@@ -1409,6 +1737,8 @@ function renderStatus() {
   let s = null;
   if (!navigator.onLine) {
     s = { glyph: "i-offline", text: "Offline", extra: "", kind: "warn", go: "transfers" };
+  } else if (jobs.some((j) => j.state === "asking")) {
+    s = { glyph: "i-alert", text: "Name Already Taken", extra: "", kind: "warn", go: "transfers" };
   } else if (active.length) {
     const ups = active.some((j) => j.direction === "upload");
     const downs = active.some((j) => j.direction === "download");
@@ -1437,10 +1767,10 @@ function renderStatus() {
   $("status-bar").hidden = s.ratio === undefined;
   $("status-fill").style.transform = `scaleX(${s.ratio ?? 0})`;
   const said = s.extra ? `${s.text} · ${s.extra}` : s.text;
-  card.title = s.go === "update" ? `${said}. Open the download page.` : `${said}. Open Transfers.`;
+  card.title = s.go === "update" ? `${said}. Install it.` : `${said}. Open Transfers.`;
 }
 $("status").addEventListener("click", () => {
-  if ($("status").dataset.go === "update") run("open_release", { url: update.url });
+  if ($("status").dataset.go === "update") installUpdate();
   else setView("transfers");
 });
 
@@ -1495,6 +1825,7 @@ async function applyPlatform() {
     const p = await invoke("platform");
     if (p.accent) document.documentElement.style.setProperty("--accent", p.accent);
     document.documentElement.classList.toggle("mica", p.mica);
+    $("set-version").textContent = `Tern ${p.version}`;
   } catch {
     // Defaults in style.css already look right.
   }
@@ -1503,6 +1834,7 @@ async function applyPlatform() {
 await applyPlatform();
 state.jobs = await invoke("transfers");
 renderJobs();
+askNextClash();
 refreshStatus();
 
 // A full name shows on hover only when the visible one is cut off.

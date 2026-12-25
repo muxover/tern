@@ -1,75 +1,53 @@
-// Asks GitHub whether a newer Tern has been released. Only a plain request for the public release
-// list is sent: no account, no files, no identifier beyond the version in the user agent.
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
-
-const LATEST: &str = "https://api.github.com/repos/muxover/tern/releases/latest";
+// New versions come from Tern's GitHub releases. The updater checks the installer against the public
+// key in tauri.conf.json before running it.
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_updater::UpdaterExt;
 
 #[derive(Serialize)]
 pub struct Update {
 	version: String,
-	url: String,
 }
 
-#[derive(Deserialize)]
-struct Release {
-	tag_name: String,
-	html_url: String,
-}
-
-pub async fn check() -> Result<Option<Update>, String> {
-	let current = env!("CARGO_PKG_VERSION");
-	let http = reqwest::Client::builder()
-		.user_agent(format!("Tern/{current}"))
-		.timeout(Duration::from_secs(10))
-		.build()
-		.map_err(|e| e.to_string())?;
-	let resp = http
-		.get(LATEST)
-		.header("Accept", "application/vnd.github+json")
-		.send()
-		.await
-		.map_err(|e| e.to_string())?;
-	// No release published yet.
-	if resp.status() == reqwest::StatusCode::NOT_FOUND {
-		return Ok(None);
-	}
-	let release: Release = resp
-		.error_for_status()
+async fn find(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
+	app.updater()
 		.map_err(|e| e.to_string())?
-		.json()
+		.check()
 		.await
-		.map_err(|e| e.to_string())?;
-	Ok(newer(&release.tag_name, current).then(|| Update {
-		version: release.tag_name.trim_start_matches('v').to_string(),
-		url: release.html_url,
-	}))
+		.map_err(|e| e.to_string())
 }
 
-fn parse(v: &str) -> Option<(u32, u32, u32)> {
-	let mut parts = v.trim().trim_start_matches('v').split('.');
-	let mut next = || parts.next()?.parse().ok();
-	Some((next()?, next()?, next()?))
+pub async fn check(app: &AppHandle) -> Result<Option<Update>, String> {
+	Ok(find(app).await?.map(|u| Update { version: u.version }))
 }
 
-fn newer(tag: &str, current: &str) -> bool {
-	match (parse(tag), parse(current)) {
-		(Some(t), Some(c)) => t > c,
-		_ => false,
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::newer;
-
-	#[test]
-	fn compares_versions_by_number() {
-		assert!(newer("v0.2.0", "0.1.0"));
-		assert!(newer("v0.1.10", "0.1.9"));
-		assert!(!newer("v0.1.0", "0.1.0"));
-		assert!(!newer("v0.0.9", "0.1.0"));
-		assert!(!newer("nightly", "0.1.0"));
-	}
+// Downloads first, then puts the transfers to rest and hands over to the installer, which closes Tern
+// and opens the new one.
+pub async fn install(app: &AppHandle) -> Result<(), String> {
+	let Some(update) = find(app).await? else {
+		return Err("Tern is already up to date.".into());
+	};
+	let (mut got, mut said) = (0u64, 101u64);
+	let installer = update
+		.download(
+			|n, total| {
+				got += n as u64;
+				let percent = total.filter(|t| *t > 0).map_or(0, |t| got * 100 / t);
+				if percent != said {
+					said = percent;
+					if let Err(e) = app.emit("update-progress", percent) {
+						eprintln!("could not send update progress: {e}");
+					}
+				}
+			},
+			|| {},
+		)
+		.await
+		.map_err(|e| format!("The update could not be downloaded: {e}"))?;
+	let transfers = &app.state::<crate::AppState>().transfers;
+	transfers.shut_down(app).await;
+	update.install(installer).map_err(|e| {
+		transfers.wake(app);
+		format!("The update could not be installed: {e}")
+	})
 }

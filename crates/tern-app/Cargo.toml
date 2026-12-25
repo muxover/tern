@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tern-core = { path = "../tern-core" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -25,3 +25,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["sync", "fs", "rt", "macros", "time"] }
 url = "2"
 winreg = "0.55"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"

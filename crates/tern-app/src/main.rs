@@ -2,24 +2,50 @@
 #![windows_subsystem = "windows"]
 
 mod accent;
+mod desktop;
 mod errors;
+mod preview;
 #[cfg(debug_assertions)]
 mod selftest;
 mod session;
+mod settings;
+mod store;
 mod transfers;
 mod update;
 
 use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tern_core::{CheckStep, Entry, TrashItem};
+use tern_core::{CheckStep, Entry, Thumbs, TrashItem};
 
 use session::Session;
-use transfers::{Job, Transfers};
+use settings::Settings;
+use transfers::{Clash, Job, Transfers};
+
+// Enough for a few very large folders; past this the oldest listing's pictures are asked for again.
+const MAX_THUMBS: usize = 20_000;
 
 pub struct AppState {
 	session: Session,
 	transfers: Transfers,
+	settings: Mutex<Settings>,
+	thumbs: Mutex<HashMap<u64, Thumbs>>,
+}
+
+impl AppState {
+	pub fn settings(&self) -> Settings {
+		self.settings.lock().unwrap_or_else(PoisonError::into_inner).clone()
+	}
+
+	fn keep_thumbs(&self, entries: &[Entry]) {
+		let mut thumbs = self.thumbs.lock().unwrap_or_else(PoisonError::into_inner);
+		if thumbs.len() > MAX_THUMBS {
+			thumbs.clear();
+		}
+		thumbs.extend(entries.iter().filter_map(|e| Some((e.fs_id, e.thumbs.clone()?))));
+	}
 }
 
 #[derive(Serialize)]
@@ -80,6 +106,7 @@ async fn sign_in(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 	state.transfers.cancel_all(&app).await;
+	state.thumbs.lock().unwrap_or_else(PoisonError::into_inner).clear();
 	state.session.sign_out(&app).await.map_err(|e| e.to_string())
 }
 
@@ -92,6 +119,7 @@ async fn list(dir: String, state: State<'_, AppState>) -> Result<Vec<Entry>, Str
 			async move { c.list(&dir).await }
 		})
 		.await?;
+	state.keep_thumbs(&entries);
 	entries.sort_by(|a, b| {
 		b.is_dir
 			.cmp(&a.is_dir)
@@ -167,6 +195,7 @@ async fn search(key: String, state: State<'_, AppState>) -> Result<Vec<Entry>, S
 			async move { c.search(&key, 500).await }
 		})
 		.await?;
+	state.keep_thumbs(&found);
 	found.sort_by(|a, b| {
 		b.is_dir
 			.cmp(&a.is_dir)
@@ -244,10 +273,16 @@ async fn upload_paths(
 
 #[tauri::command]
 async fn download(entries: Vec<Entry>, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-	let Some(folder) = app.dialog().file().set_title("Download To").blocking_pick_folder() else {
-		return Ok(());
+	// A chosen folder that is gone (a drive unplugged, say) falls back to asking.
+	let dir = match state.settings().download_dir.filter(|d| d.is_dir()) {
+		Some(dir) => dir,
+		None => {
+			let Some(folder) = app.dialog().file().set_title("Download To").blocking_pick_folder() else {
+				return Ok(());
+			};
+			folder.into_path().map_err(|e| e.to_string())?
+		}
 	};
-	let dir = folder.into_path().map_err(|e| e.to_string())?;
 	state.transfers.download(&app, entries, dir).await;
 	Ok(())
 }
@@ -263,25 +298,57 @@ async fn cancel_transfer(id: u64, app: AppHandle, state: State<'_, AppState>) ->
 	Ok(())
 }
 
-// Only Tern's own release pages, so the page can never be made to open anything else.
 #[tauri::command]
-async fn open_release(url: String, app: AppHandle) -> Result<(), String> {
-	use tauri_plugin_opener::OpenerExt;
-	if !url.starts_with("https://github.com/muxover/tern/releases/") {
-		return Err("That link is not a Tern release page.".into());
-	}
-	app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+async fn check_update(app: AppHandle) -> Result<Option<update::Update>, String> {
+	update::check(&app).await
 }
 
 #[tauri::command]
-async fn check_update() -> Result<Option<update::Update>, String> {
-	update::check().await
+async fn install_update(app: AppHandle) -> Result<(), String> {
+	update::install(&app).await
 }
 
-// Bytes per second for every upload together; 0 removes the limit.
 #[tauri::command]
-fn set_upload_limit(bytes_per_sec: u64) {
-	tern_core::set_upload_limit(bytes_per_sec);
+fn settings(state: State<'_, AppState>) -> Settings {
+	state.settings()
+}
+
+#[tauri::command]
+async fn save_settings(settings: Settings, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+	settings.apply(&app);
+	*state.settings.lock().unwrap_or_else(PoisonError::into_inner) = settings.clone();
+	let path = store::file(&app, settings::FILE).map_err(|e| e.to_string())?;
+	store::save(&path, &settings).map_err(|e| format!("The settings could not be saved: {e}"))
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+	let Some(folder) = app.dialog().file().set_title("Download Folder").blocking_pick_folder() else {
+		return Ok(None);
+	};
+	let path = folder.into_path().map_err(|e| e.to_string())?;
+	Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+async fn resolve_clash(id: u64, choice: Clash, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+	state.transfers.resolve(&app, id, choice);
+	Ok(())
+}
+
+#[tauri::command]
+async fn thumbnail(id: u64, large: bool, state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+	let found = {
+		let thumbs = state.thumbs.lock().unwrap_or_else(PoisonError::into_inner);
+		thumbs.get(&id).cloned()
+	};
+	let Some(thumbs) = found else {
+		return Err("No preview for this file.".into());
+	};
+	let url = if large { thumbs.large } else { thumbs.small };
+	let client = state.session.require().await?;
+	let bytes = client.thumbnail(&url).await.map_err(|e| errors::plain(&e))?;
+	Ok(tauri::ipc::Response::new(bytes.to_vec()))
 }
 
 #[tauri::command]
@@ -306,6 +373,7 @@ async fn clear_finished(app: AppHandle, state: State<'_, AppState>) -> Result<()
 struct Platform {
 	accent: Option<String>,
 	mica: bool,
+	version: &'static str,
 }
 
 #[tauri::command]
@@ -313,6 +381,7 @@ fn platform() -> Platform {
 	Platform {
 		accent: accent::system_accent(),
 		mica: accent::has_mica(),
+		version: env!("CARGO_PKG_VERSION"),
 	}
 }
 
@@ -346,15 +415,53 @@ fn natural_key(name: &str) -> Vec<(u8, String, u64)> {
 	out
 }
 
+fn load_settings(app: &AppHandle) -> Settings {
+	let loaded = store::file(app, settings::FILE)
+		.map_err(|e| e.to_string())
+		.and_then(|p| store::load(&p).map_err(|e| e.to_string()));
+	loaded
+		.unwrap_or_else(|e| {
+			eprintln!("Tern: could not read the settings, using the defaults: {e}");
+			None
+		})
+		.unwrap_or_default()
+}
+
 fn main() {
 	tauri::Builder::default()
+		// First, so a second start only brings the running window forward.
+		.plugin(tauri_plugin_single_instance::init(|app, _, _| desktop::show(app)))
 		.plugin(tauri_plugin_dialog::init())
 		.plugin(tauri_plugin_opener::init())
+		.plugin(tauri_plugin_notification::init())
+		.plugin(tauri_plugin_updater::Builder::new().build())
+		.register_asynchronous_uri_scheme_protocol("preview", |ctx, req, responder| {
+			// The sign-in window shows TeraBox's own pages; they get nothing from here.
+			if ctx.webview_label() != "main" {
+				return;
+			}
+			let app = ctx.app_handle().clone();
+			tauri::async_runtime::spawn(async move { responder.respond(preview::serve(&app, req).await) });
+		})
+		.on_window_event(|window, event| {
+			if window.label() == "main"
+				&& let tauri::WindowEvent::CloseRequested { api, .. } = event
+			{
+				api.prevent_close();
+				desktop::close(window.app_handle());
+			}
+		})
 		.setup(|app| {
 			app.manage(AppState {
 				session: Session::new(app.handle().clone()),
 				transfers: Transfers::default(),
+				settings: Mutex::new(load_settings(app.handle())),
+				thumbs: Mutex::default(),
 			});
+			let state = app.state::<AppState>();
+			state.transfers.load(app.handle());
+			state.settings().apply(app.handle());
+			desktop::build_tray(app.handle())?;
 			if let Some(window) = app.get_webview_window("main") {
 				window.show()?;
 			}
@@ -384,8 +491,12 @@ fn main() {
 			transfers,
 			cancel_transfer,
 			check_update,
-			open_release,
-			set_upload_limit,
+			install_update,
+			settings,
+			save_settings,
+			pick_folder,
+			resolve_clash,
+			thumbnail,
 			pause_transfer,
 			retry_transfer,
 			clear_finished,
