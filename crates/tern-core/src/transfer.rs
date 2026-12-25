@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::api;
 use crate::client::{now_secs, read_pcs_json};
+use crate::ranges::{RANGE_SIZE, RangeMap, map_path, remove_if_there};
 use crate::{Cancel, Client, Entry, Error, Progress, Uploaded};
 
 // Slow home uplinks drop long requests now and then; a block gets several patient retries.
@@ -22,6 +23,9 @@ const BLOCK_ATTEMPTS: usize = 6;
 // Three blocks fill a slow line without stretching each request out; the official uploader uses five.
 const PARALLEL_BLOCKS: usize = 3;
 const DOWNLOAD_ATTEMPTS: usize = 5;
+// TeraBox paces each connection on its own, so a big file comes faster over a few.
+const PARALLEL_RANGES: usize = 4;
+const RANGED_FROM: u64 = 2 * RANGE_SIZE;
 const BACKOFF: [Duration; 5] = [
 	Duration::from_secs(1),
 	Duration::from_secs(2),
@@ -56,16 +60,19 @@ impl Client {
 			.unwrap_or_else(now_secs);
 
 		let md5s = hash_blocks(&mut file, size, cancel).await?;
-		let pre = self.call(api::precreate(remote_path, size, &md5s, mtime)).await?;
-		let pre = api::parse_precreate(&pre, md5s.len())?;
+		let answer = self.call(api::precreate(remote_path, size, &md5s, mtime)).await?;
+		let pre = api::parse_precreate(&answer, md5s.len())?;
 
 		if pre.rapid {
-			if !pre.complete {
+			let answer = if pre.complete {
+				answer.get("info").filter(|i| i.is_object()).unwrap_or(&answer).clone()
+			} else {
 				self.call(api::create_file(remote_path, size, &pre, &md5s, mtime))
-					.await?;
-			}
+					.await?
+			};
 			progress.advanced(size, size);
-			return Ok(Uploaded::AlreadyOnServer);
+			let made = api::parse_created("create", &answer, remote_path, false, size, mtime).ok();
+			return Ok(Uploaded::AlreadyOnServer(made));
 		}
 
 		if !pre.needed.is_empty() {
@@ -124,6 +131,20 @@ impl Client {
 		}
 		let part = part_path(local, entry.fs_id);
 
+		if entry.size >= RANGED_FROM {
+			// If several connections at once keep failing, one alone may still get through.
+			let mut outcome = self
+				.download_ranges(entry, &part, PARALLEL_RANGES, progress, cancel)
+				.await;
+			if matches!(&outcome, Err(e) if retryable_download(e)) {
+				outcome = self.download_ranges(entry, &part, 1, progress, cancel).await;
+			}
+			if outcome? {
+				return finish_part(&part, local).await;
+			}
+			// The server doesn't do ranges: fall through to one plain request.
+		}
+
 		let mut last_err = None;
 		for attempt in 0..DOWNLOAD_ATTEMPTS {
 			if cancel.is_cancelled() {
@@ -136,18 +157,182 @@ impl Client {
 				}
 			}
 			match self.download_attempt(entry, &part, progress, cancel).await {
-				Ok(()) => {
-					if fs::try_exists(local).await? {
-						return Err(Error::Exists(local.to_path_buf()));
-					}
-					fs::rename(&part, local).await?;
-					return Ok(());
-				}
+				Ok(()) => return finish_part(&part, local).await,
 				Err(e) if retryable_download(&e) => last_err = Some(e),
 				Err(e) => return Err(e),
 			}
 		}
 		Err(last_err.unwrap_or_else(|| Error::bad("download", "the download did not finish")))
+	}
+
+	// Fetches the missing ranges, `lanes` at a time. False means the server ignores ranges.
+	async fn download_ranges(
+		&self,
+		entry: &Entry,
+		part: &Path,
+		lanes: usize,
+		progress: &dyn Progress,
+		cancel: &Cancel,
+	) -> Result<bool, Error> {
+		let total = entry.size;
+		let map = match RangeMap::load(part, total).await? {
+			Some(Ok(map)) if fs::try_exists(part).await? => map,
+			None => {
+				let prefix = match fs::metadata(part).await {
+					Ok(m) if m.len() <= total => m.len(),
+					Ok(_) => {
+						fs::remove_file(part).await?;
+						0
+					}
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+					Err(e) => return Err(e.into()),
+				};
+				RangeMap::new(total, prefix)
+			}
+			Some(_) => {
+				remove_if_there(part).await?;
+				RangeMap::new(total, 0)
+			}
+		};
+		// Saved before the first byte, so a part file with holes is never taken for a whole prefix.
+		map.save(part).await?;
+		drop(OpenOptions::new().create(true).append(true).open(part).await?);
+
+		let missing = map.missing();
+		let done = AtomicU64::new(map.done());
+		progress.advanced(map.done(), total);
+		if !missing.is_empty() {
+			let job = RangeJob {
+				entry,
+				part,
+				link: tokio::sync::Mutex::new(Some(self.download_link(entry.fs_id).await?)),
+				map: tokio::sync::Mutex::new(map),
+				done: &done,
+				progress,
+				cancel,
+			};
+			let mut results = stream::iter(missing)
+				.map(|i| self.fetch_range(&job, i))
+				.buffer_unordered(lanes);
+			while let Some(result) = results.next().await {
+				match result {
+					Ok(true) => {}
+					Ok(false) => {
+						drop(results);
+						remove_if_there(part).await?;
+						remove_if_there(&map_path(part)).await?;
+						return Ok(false);
+					}
+					Err(e) => {
+						// Lanes that were cancelled still save how far they got, so Resume continues from there.
+						if matches!(e, Error::Cancelled) {
+							while results.next().await.is_some() {}
+						}
+						return Err(e);
+					}
+				}
+			}
+		}
+		OpenOptions::new().write(true).open(part).await?.sync_all().await?;
+		Ok(true)
+	}
+
+	async fn fetch_range(&self, job: &RangeJob<'_>, i: usize) -> Result<bool, Error> {
+		let mut failures = 0;
+		loop {
+			if job.cancel.is_cancelled() {
+				return Err(Error::Cancelled);
+			}
+			let (from, to) = job.map.lock().await.span(i);
+			if from >= to {
+				return Ok(true);
+			}
+			let mut at = from;
+			let result = self.fetch_span(job, &mut at, to).await;
+			if at > from {
+				let mut map = job.map.lock().await;
+				map.set_next(i, at);
+				map.save(job.part).await?;
+				failures = 0;
+			}
+			match result {
+				Ok(ranged) => {
+					if !ranged {
+						return Ok(false);
+					}
+				}
+				Err(e) if retryable_download(&e) => {
+					if failures + 1 == DOWNLOAD_ATTEMPTS {
+						return Err(e);
+					}
+					// Links expire; the next try asks for a new one.
+					*job.link.lock().await = None;
+					tokio::select! {
+						() = tokio::time::sleep(BACKOFF[failures]) => {}
+						() = job.cancel.cancelled() => return Err(Error::Cancelled),
+					}
+					failures += 1;
+				}
+				Err(e) => return Err(e),
+			}
+		}
+	}
+
+	// Writes bytes from `*at` up to `to`, moving `at` along only past bytes that are on disk.
+	async fn fetch_span(&self, job: &RangeJob<'_>, at: &mut u64, to: u64) -> Result<bool, Error> {
+		let total = job.entry.size;
+		let link = {
+			let mut link = job.link.lock().await;
+			match link.as_ref() {
+				Some(url) => url.clone(),
+				None => link.insert(self.download_link(job.entry.fs_id).await?).clone(),
+			}
+		};
+		let from = *at;
+		let resp = tokio::time::timeout(STALL, self.fetch(link, from, Some(to)))
+			.await
+			.map_err(|_| Error::bad("download", "the connection stalled"))??;
+		let mut resp = match resp.status() {
+			StatusCode::PARTIAL_CONTENT if resumes_at(&resp, from, total) => resp,
+			StatusCode::PARTIAL_CONTENT => return Err(Error::bad("download", "the server sent the wrong range")),
+			StatusCode::OK => return Ok(false),
+			_ => {
+				resp.error_for_status()?;
+				return Err(Error::bad("download", "unexpected status"));
+			}
+		};
+		let mut out = OpenOptions::new().write(true).open(job.part).await?;
+		out.seek(SeekFrom::Start(from)).await?;
+		let mut next = from;
+		let outcome = loop {
+			let chunk = tokio::select! {
+				got = tokio::time::timeout(STALL, resp.chunk()) => match got {
+					Ok(Ok(Some(chunk))) => chunk,
+					Ok(Ok(None)) if next == to => break Ok(true),
+					Ok(Ok(None)) => break Err(Error::bad("download", "the connection closed early")),
+					Ok(Err(e)) => break Err(e.into()),
+					Err(_) => break Err(Error::bad("download", "the connection stalled")),
+				},
+				() = job.cancel.cancelled() => break Err(Error::Cancelled),
+			};
+			let n = chunk.len() as u64;
+			if next + n > to {
+				break Err(Error::bad("download", "the server sent more than was asked for"));
+			}
+			if let Err(e) = out.write_all(&chunk).await {
+				break Err(e.into());
+			}
+			next += n;
+			let done = job.done.fetch_add(n, Ordering::SeqCst) + n;
+			job.progress.advanced(done, total);
+			if job.cancel.is_cancelled() {
+				break Err(Error::Cancelled);
+			}
+		};
+		out.flush().await?;
+		out.sync_data().await?;
+		*at = next;
+		outcome
 	}
 
 	async fn download_attempt(
@@ -173,7 +358,7 @@ impl Client {
 		}
 
 		let link = self.download_link(entry.fs_id).await?;
-		let resp = tokio::time::timeout(STALL, self.fetch(link, have))
+		let resp = tokio::time::timeout(STALL, self.fetch(link, have, None))
 			.await
 			.map_err(|_| Error::bad("download", "the connection stalled"))??;
 		let mut out = match resp.status() {
@@ -235,7 +420,6 @@ impl Client {
 		Ok(())
 	}
 
-	// The server blocks are sent to; shown by the connection check and used by every upload.
 	async fn upload_block(&self, job: &BlockJob<'_>, index: usize) -> Result<(), Error> {
 		if job.cancel.is_cancelled() {
 			return Err(Error::Cancelled);
@@ -258,6 +442,7 @@ impl Client {
 		.await
 	}
 
+	// The server blocks are sent to; shown by the connection check and used by every upload.
 	// Looked up once per session (it takes seconds), and again only after it starts failing.
 	pub async fn upload_host(&self) -> Url {
 		let mut cached = self.inner.upload_host.lock().await;
@@ -436,6 +621,34 @@ struct BlockJob<'a> {
 	sent: &'a AtomicU64,
 	progress: &'a dyn Progress,
 	cancel: &'a Cancel,
+}
+
+// What every range of one download shares.
+struct RangeJob<'a> {
+	entry: &'a Entry,
+	part: &'a Path,
+	link: tokio::sync::Mutex<Option<Url>>,
+	map: tokio::sync::Mutex<RangeMap>,
+	done: &'a AtomicU64,
+	progress: &'a dyn Progress,
+	cancel: &'a Cancel,
+}
+
+// The map goes first: a complete part without one still reads as complete.
+async fn finish_part(part: &Path, local: &Path) -> Result<(), Error> {
+	if fs::try_exists(local).await? {
+		return Err(Error::Exists(local.to_path_buf()));
+	}
+	remove_if_there(&map_path(part)).await?;
+	fs::rename(part, local).await?;
+	Ok(())
+}
+
+// Throws away what a cancelled download left behind.
+pub async fn remove_part(local: &Path, fs_id: u64) -> Result<(), Error> {
+	let part = part_path(local, fs_id);
+	remove_if_there(&part).await?;
+	remove_if_there(&map_path(&part)).await
 }
 
 // Moves a block URL to another upload server, keeping its path and query.

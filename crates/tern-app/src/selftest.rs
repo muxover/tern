@@ -99,7 +99,7 @@ pub fn spawn(app: AppHandle) {
 				"selftest: upload 5 MiB sent in {} ms",
 				t.elapsed().as_millis()
 			)),
-			Ok(Uploaded::AlreadyOnServer) => diag("selftest: upload answered already on server"),
+			Ok(Uploaded::AlreadyOnServer(_)) => diag("selftest: upload answered already on server"),
 			Err(e) => diag(&format!("selftest: upload failed: {e}")),
 		}
 		let entry = match client.list(DIR).await {

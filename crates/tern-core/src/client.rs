@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, LOCATION, RANGE, USER_AGENT};
 use serde_json::Value;
@@ -9,9 +10,11 @@ use crate::api::{self, Method, Request, TaskState};
 use crate::{CheckStep, Credentials, Endpoints, Entry, Error, Quota, TrashItem};
 
 const MAX_REDIRECTS: usize = 10;
-// Moving a big folder can take a while; this waits up to two minutes.
 // Longest an API call may take, answer included.
 const API_TIMEOUT: Duration = Duration::from_secs(60);
+// Moving a big folder can take a while; this waits up to two minutes.
+// Links last hours; quick look asks for a new one well before that.
+const LINK_LIFE: Duration = Duration::from_secs(20 * 60);
 const TASK_POLLS: usize = 240;
 const TASK_POLL_DELAY: Duration = Duration::from_millis(500);
 
@@ -29,6 +32,8 @@ pub(crate) struct Inner {
 	js_token: String,
 	bdstoken: String,
 	pub upload_host: tokio::sync::Mutex<Option<Url>>,
+	// Download links for quick look, which reads one file in many small steps.
+	links: tokio::sync::Mutex<HashMap<u64, (Url, Instant)>>,
 }
 
 impl Client {
@@ -90,6 +95,7 @@ impl Client {
 				js_token,
 				bdstoken,
 				upload_host: tokio::sync::Mutex::new(None),
+				links: tokio::sync::Mutex::new(HashMap::new()),
 			}),
 		})
 	}
@@ -317,6 +323,73 @@ impl Client {
 		api::parse_dlink(&v)
 	}
 
+	// A preview picture from TeraBox's image servers.
+	pub async fn thumbnail(&self, url: &Url) -> Result<bytes::Bytes, Error> {
+		let mut req = self
+			.inner
+			.http
+			.get(url.clone())
+			.header(USER_AGENT, self.inner.user_agent.clone());
+		if api::is_terabox(url) {
+			req = req.header(COOKIE, self.inner.cookie.clone());
+		}
+		Ok(req
+			.timeout(API_TIMEOUT)
+			.send()
+			.await?
+			.error_for_status()?
+			.bytes()
+			.await?)
+	}
+
+	// Bytes `from..to` of a file (to the end without `to`), and the file's full size.
+	pub async fn read(&self, fs_id: u64, from: u64, to: Option<u64>) -> Result<(bytes::Bytes, u64), Error> {
+		match self.read_once(fs_id, from, to).await {
+			Err(Error::Http(_)) => {
+				self.inner.links.lock().await.remove(&fs_id);
+				self.read_once(fs_id, from, to).await
+			}
+			other => other,
+		}
+	}
+
+	async fn read_once(&self, fs_id: u64, from: u64, to: Option<u64>) -> Result<(bytes::Bytes, u64), Error> {
+		let known = {
+			let links = self.inner.links.lock().await;
+			links
+				.get(&fs_id)
+				.filter(|(_, at)| at.elapsed() < LINK_LIFE)
+				.map(|(url, _)| url.clone())
+		};
+		let link = match known {
+			Some(url) => url,
+			None => {
+				let url = self.download_link(fs_id).await?;
+				let mut links = self.inner.links.lock().await;
+				links.retain(|_, (_, at)| at.elapsed() < LINK_LIFE);
+				links.insert(fs_id, (url.clone(), Instant::now()));
+				url
+			}
+		};
+		let work = async {
+			let resp = self.fetch(link, from, to).await?.error_for_status()?;
+			let ranged = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+			let total = resp
+				.headers()
+				.get(reqwest::header::CONTENT_RANGE)
+				.and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok());
+			if (from > 0 || to.is_some()) && !ranged {
+				return Err(Error::bad("preview", "the server ignored the range"));
+			}
+			let body = resp.bytes().await?;
+			let total = total.unwrap_or(from + body.len() as u64);
+			Ok((body, total))
+		};
+		tokio::time::timeout(API_TIMEOUT * 3, work)
+			.await
+			.map_err(|_| Error::bad("preview", "the connection stalled"))?
+	}
+
 	pub(crate) async fn call(&self, req: Request) -> Result<Value, Error> {
 		let call = req.call;
 		let mut url = Url::parse(&self.inner.api_host)
@@ -350,10 +423,17 @@ impl Client {
 			.header(USER_AGENT, self.inner.user_agent.clone())
 	}
 
-	pub(crate) async fn fetch(&self, url: Url, range_from: u64) -> Result<reqwest::Response, Error> {
+	pub(crate) async fn fetch(
+		&self,
+		url: Url,
+		range_from: u64,
+		range_to: Option<u64>,
+	) -> Result<reqwest::Response, Error> {
 		let mut headers = HeaderMap::new();
-		if range_from > 0 {
-			let value = HeaderValue::from_str(&format!("bytes={range_from}-"))
+		if range_from > 0 || range_to.is_some() {
+			// The end of an HTTP range is inclusive; ours is not.
+			let to = range_to.map(|t| (t - 1).to_string()).unwrap_or_default();
+			let value = HeaderValue::from_str(&format!("bytes={range_from}-{to}"))
 				.map_err(|_| Error::bad("download", "invalid range"))?;
 			headers.insert(RANGE, value);
 		}

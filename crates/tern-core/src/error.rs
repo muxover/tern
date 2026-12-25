@@ -4,6 +4,9 @@ use std::path::PathBuf;
 pub enum Error {
 	#[error("Signed out of TeraBox. Sign in again.")]
 	SignedOut,
+	// errno 4000023, "need verify": a stale jsToken, or a captcha waiting on the website.
+	#[error("TeraBox wants you to verify your account. Open terabox.com in your browser, then try again.")]
+	Verify,
 	#[error("Signed in, but TeraBox's page did not include the {0}. Tern may need an update.")]
 	TokenMissing(&'static str),
 	#[error("TeraBox refused {call} (error {errno})")]

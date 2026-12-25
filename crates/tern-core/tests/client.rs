@@ -570,7 +570,7 @@ async fn rapid_upload_sends_no_blocks() {
 		.upload(&local, "/r.bin", &rec, &Cancel::default())
 		.await
 		.expect("upload");
-	assert!(matches!(result, Uploaded::AlreadyOnServer));
+	assert!(matches!(result, Uploaded::AlreadyOnServer(_)));
 	let total = (BLOCK + 10) as u64;
 	assert_eq!(rec.0.lock().expect("lock").as_slice(), &[(total, total)]);
 }
@@ -630,6 +630,7 @@ fn entry(fs_id: u64, size: u64) -> Entry {
 		is_dir: false,
 		size,
 		modified: 0,
+		..Entry::default()
 	}
 }
 
@@ -750,4 +751,195 @@ async fn part_of_another_file_is_not_resumed() {
 		.await
 		.expect("download");
 	assert_eq!(std::fs::read(&local).expect("read"), data);
+}
+
+// ---- ranged downloads ----
+
+const BIG: usize = 40 * 1024 * 1024 + 123;
+
+struct Ranged {
+	data: Vec<u8>,
+	// Requests answered so far; the first `fail` of them get a 503.
+	seen: std::sync::atomic::AtomicUsize,
+	fail: usize,
+	ignore_range: bool,
+}
+
+impl Respond for Ranged {
+	fn respond(&self, req: &Request) -> ResponseTemplate {
+		let n = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		if n < self.fail {
+			return ResponseTemplate::new(503);
+		}
+		let range = req
+			.headers
+			.get("range")
+			.and_then(|v| v.to_str().ok())
+			.unwrap_or_default();
+		let Some((from, to)) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else {
+			return ResponseTemplate::new(200).set_body_bytes(self.data.clone());
+		};
+		if self.ignore_range {
+			return ResponseTemplate::new(200).set_body_bytes(self.data.clone());
+		}
+		let from: usize = from.parse().expect("from");
+		let to: usize = to.parse().unwrap_or(self.data.len() - 1);
+		ResponseTemplate::new(206)
+			.insert_header("Content-Range", format!("bytes {from}-{to}/{}", self.data.len()))
+			.set_body_bytes(self.data[from..=to].to_vec())
+	}
+}
+
+async fn serve_ranged(server: &MockServer, data: &[u8], fail: usize, ignore_range: bool) {
+	mount_dlink(server, 77).await;
+	Mock::given(method("GET"))
+		.and(path("/file/blob"))
+		.respond_with(Ranged {
+			data: data.to_vec(),
+			seen: Default::default(),
+			fail,
+			ignore_range,
+		})
+		.mount(server)
+		.await;
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+	std::fs::read_dir(dir)
+		.expect("dir")
+		.map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+		.collect()
+}
+
+#[tokio::test]
+async fn big_file_comes_in_ranges_and_survives_errors() {
+	let (server, client) = connected().await;
+	let data = test_bytes(BIG);
+	serve_ranged(&server, &data, 2, false).await;
+	let dir = tempfile::tempdir().expect("tempdir");
+	let dest = dir.path().join("big.bin");
+	client
+		.download(&entry(77, BIG as u64), &dest, &NoProgress, &Cancel::default())
+		.await
+		.expect("download");
+	assert!(std::fs::read(&dest).expect("read") == data);
+	assert_eq!(names_in(dir.path()), vec!["big.bin"]);
+}
+
+#[tokio::test]
+async fn big_file_continues_a_plain_part() {
+	let (server, client) = connected().await;
+	let data = test_bytes(BIG);
+	serve_ranged(&server, &data, 0, false).await;
+	let dir = tempfile::tempdir().expect("tempdir");
+	let dest = dir.path().join("big.bin");
+	let have = 20 * 1024 * 1024;
+	std::fs::write(tern_core::part_path(&dest, 77), &data[..have]).expect("part");
+	client
+		.download(&entry(77, BIG as u64), &dest, &NoProgress, &Cancel::default())
+		.await
+		.expect("download");
+	assert!(std::fs::read(&dest).expect("read") == data);
+	for req in requests_to(&server, "/file/blob").await {
+		let range = req.headers["range"].to_str().expect("range").to_string();
+		let from: usize = range[6..].split('-').next().expect("from").parse().expect("number");
+		assert!(from >= have, "{range} was already there");
+	}
+}
+
+#[tokio::test]
+async fn cancelled_ranges_resume_and_can_be_removed() {
+	let (server, client) = connected().await;
+	let data = test_bytes(BIG);
+	serve_ranged(&server, &data, 0, false).await;
+	let dir = tempfile::tempdir().expect("tempdir");
+	let dest = dir.path().join("big.bin");
+	let cancel = Cancel::default();
+	let stopped = client
+		.download(
+			&entry(77, BIG as u64),
+			&dest,
+			&CancelAfterFirst(cancel.clone()),
+			&cancel,
+		)
+		.await;
+	assert!(matches!(stopped, Err(Error::Cancelled)));
+	assert_eq!(names_in(dir.path()).len(), 2);
+	client
+		.download(&entry(77, BIG as u64), &dest, &NoProgress, &Cancel::default())
+		.await
+		.expect("resume");
+	assert!(std::fs::read(&dest).expect("read") == data);
+
+	std::fs::remove_file(&dest).expect("remove");
+	let cancel = Cancel::default();
+	let again = client
+		.download(
+			&entry(77, BIG as u64),
+			&dest,
+			&CancelAfterFirst(cancel.clone()),
+			&cancel,
+		)
+		.await;
+	assert!(matches!(again, Err(Error::Cancelled)));
+	tern_core::remove_part(&dest, 77).await.expect("remove part");
+	assert!(names_in(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn server_without_ranges_still_works() {
+	let (server, client) = connected().await;
+	let data = test_bytes(BIG);
+	serve_ranged(&server, &data, 0, true).await;
+	let dir = tempfile::tempdir().expect("tempdir");
+	let dest = dir.path().join("big.bin");
+	client
+		.download(&entry(77, BIG as u64), &dest, &NoProgress, &Cancel::default())
+		.await
+		.expect("download");
+	assert!(std::fs::read(&dest).expect("read") == data);
+}
+
+#[tokio::test]
+async fn need_verify_is_its_own_error() {
+	let (server, client) = connected().await;
+	Mock::given(path("/api/quota"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(r#"{"errno":4000023,"errmsg":"need verify"}"#))
+		.mount(&server)
+		.await;
+	assert!(matches!(client.quota().await, Err(Error::Verify)));
+}
+
+#[tokio::test]
+async fn thumbnails_and_reads_for_quick_look() {
+	let (server, client) = connected().await;
+	let data = test_bytes(5000);
+	serve_ranged(&server, &data, 0, false).await;
+	let thumb = format!("{}/thumb?size=c140", server.uri());
+	Mock::given(path("/api/list"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(format!(
+			r#"{{"errno":0,"list":[{{"fs_id":77,"path":"/a.png","size":5000,"thumbs":{{"url1":"{thumb}","url3":"{thumb}"}}}},{{"fs_id":78,"path":"/b.txt"}}]}}"#
+		)))
+		.mount(&server)
+		.await;
+	Mock::given(path("/thumb"))
+		.respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1, 2, 3]))
+		.mount(&server)
+		.await;
+	let list = client.list("/").await.expect("list");
+	assert_eq!((list[0].has_thumb, list[1].has_thumb), (true, false));
+	assert!(!serde_json::to_string(&list[0]).expect("json").contains("size=c140"));
+	let small = &list[0].thumbs.as_ref().expect("thumbs").small;
+	assert_eq!(client.thumbnail(small).await.expect("thumb").as_ref(), [1, 2, 3]);
+	// The image host is not TeraBox's here, so it must not get the cookie.
+	assert!(!requests_to(&server, "/thumb").await[0].headers.contains_key("cookie"));
+
+	let (part, total) = client.read(77, 100, Some(200)).await.expect("read");
+	assert_eq!((part.as_ref(), total), (&data[100..200], 5000));
+	client.read(77, 200, Some(300)).await.expect("read");
+	assert_eq!(
+		requests_to(&server, "/api/filemetas").await.len(),
+		1,
+		"the link is reused"
+	);
 }

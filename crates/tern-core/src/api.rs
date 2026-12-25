@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
-use crate::{Entry, Error, Quota, TrashItem};
+use crate::{Entry, Error, Quota, Thumbs, TrashItem};
 
 pub(crate) const DEFAULT_WEB: &str = "https://www.terabox.com";
 pub(crate) const DEFAULT_LOCATE_UPLOAD: &str = "https://d.terabox.com";
@@ -60,6 +60,8 @@ pub(crate) fn looks_like_html(body: &str) -> bool {
 	t.starts_with('<')
 }
 
+const NEED_VERIFY: i64 = 4000023;
+
 fn is_session_errno(errno: i64) -> bool {
 	errno == -6 || (9000..10000).contains(&errno)
 }
@@ -74,6 +76,9 @@ pub(crate) fn check_errno(call: &'static str, v: &Value) -> Result<(), Error> {
 	}
 	if is_session_errno(errno) {
 		return Err(Error::SignedOut);
+	}
+	if errno == NEED_VERIFY {
+		return Err(Error::Verify);
 	}
 	Err(Error::Api {
 		call,
@@ -189,6 +194,7 @@ fn parse_entry(call: &'static str, item: &Value) -> Result<Entry, Error> {
 	let path = field_str(item, "path")
 		.ok_or_else(|| Error::bad(call, "an item has no path"))?
 		.to_string();
+	let thumbs = parse_thumbs(item);
 	let name = field_str(item, "server_filename")
 		.map(str::to_string)
 		.unwrap_or_else(|| base_name(&path));
@@ -199,6 +205,22 @@ fn parse_entry(call: &'static str, item: &Value) -> Result<Entry, Error> {
 		size: field_u64(item, "size").unwrap_or(0),
 		modified: item.get("server_mtime").and_then(as_i64).unwrap_or(0),
 		path,
+		has_thumb: thumbs.is_some(),
+		thumbs,
+	})
+}
+
+// `thumbs` holds the same picture in growing sizes: icon, url1, url2, url3.
+fn parse_thumbs(item: &Value) -> Option<Thumbs> {
+	let thumbs = item.get("thumbs")?;
+	let pick = |keys: [&str; 4]| {
+		keys.iter()
+			.filter_map(|k| Url::parse(field_str(thumbs, k)?).ok())
+			.find(|u| matches!(u.scheme(), "http" | "https"))
+	};
+	Some(Thumbs {
+		small: pick(["url1", "icon", "url2", "url3"])?,
+		large: pick(["url3", "url2", "url1", "icon"])?,
 	})
 }
 
@@ -266,6 +288,7 @@ pub(crate) fn parse_created(
 		size: field_u64(v, "size").unwrap_or(size),
 		modified,
 		path,
+		..Entry::default()
 	})
 }
 
@@ -640,6 +663,21 @@ pub(crate) fn normalize_origin(raw: &str) -> Option<String> {
 		return None;
 	}
 	Some(url.origin().ascii_serialization())
+}
+
+pub(crate) fn is_terabox(url: &Url) -> bool {
+	url.host_str().is_some_and(|h| {
+		let h = h.to_ascii_lowercase();
+		[
+			"terabox.com",
+			"1024terabox.com",
+			"1024tera.com",
+			"terabox.app",
+			"teraboxapp.com",
+		]
+		.iter()
+		.any(|d| h == *d || h.ends_with(&format!(".{d}")))
+	})
 }
 
 // Cookies go to the host the user signed in on and to TeraBox's own regional domains, never elsewhere.

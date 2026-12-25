@@ -2,6 +2,7 @@ mod api;
 mod client;
 mod error;
 mod limit;
+mod ranges;
 mod transfer;
 
 use std::fmt;
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use client::Client;
 pub use error::Error;
 pub use limit::{set_upload_limit, upload_limit};
-pub use transfer::part_path;
+pub use transfer::{part_path, remove_part};
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -44,7 +45,7 @@ impl Default for Endpoints {
 	}
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
 	pub fs_id: u64,
 	pub path: String,
@@ -52,6 +53,18 @@ pub struct Entry {
 	pub is_dir: bool,
 	pub size: u64,
 	pub modified: i64,
+	// TeraBox's own small and large previews. The links are signed, so they stay out of the window and
+	// out of anything saved; `has_thumb` is all the window needs.
+	#[serde(default)]
+	pub has_thumb: bool,
+	#[serde(skip)]
+	pub thumbs: Option<Thumbs>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Thumbs {
+	pub small: url::Url,
+	pub large: url::Url,
 }
 
 // Something in TeraBox's Recycle Bin.
@@ -71,7 +84,8 @@ pub struct Quota {
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum Uploaded {
 	Sent(Entry),
-	AlreadyOnServer,
+	// The copy TeraBox made from content it already had, when its answer says where.
+	AlreadyOnServer(Option<Entry>),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
