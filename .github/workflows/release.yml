@@ -29,7 +29,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         # The updater signature is asked for here only, so a local build needs no key.
-        run: npx tauri build --config updater.conf.json
+        # A newline at the end of the stored key would make signing fail.
+        run: |
+          $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
+          npx tauri build --config updater.conf.json
       - name: Write the update feed
         shell: pwsh
         run: |

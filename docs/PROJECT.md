@@ -51,7 +51,7 @@ Tern contacts two places: TeraBox's servers, to do what you ask, and `github.com
 ## How it's built
 
 - **Rust** for everything that talks to TeraBox or touches files: `tern-core` is the protocol client, tested against a local mock server; `tern-app` holds the session, the transfer queue and the commands.
-- **Tauri 2 with WebView2** for the window, because it gives a small installer (under 4 MB) and uses the browser engine Windows already ships, which is also what TeraBox's sign-in page needs.
+- **Tauri 2 with WebView2** for the window, because it gives a small installer (under 5 MB) and uses the browser engine Windows already ships, which is also what TeraBox's sign-in page needs.
 - **Plain HTML, CSS and JavaScript** for the interface, with no framework and no build step.
 - **NSIS** for a per-user installer that needs no administrator rights.
 
