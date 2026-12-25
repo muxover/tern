@@ -14,7 +14,16 @@ async fn find(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Update>, S
 		.map_err(|e| e.to_string())?
 		.check()
 		.await
-		.map_err(|e| e.to_string())
+		.map_err(|e| match e {
+			tauri_plugin_updater::Error::Reqwest(_) => {
+				"Couldn't reach GitHub to check for updates. Check your internet, then try again.".into()
+			}
+			// GitHub answered, but the latest release has no update file or an unreadable one.
+			tauri_plugin_updater::Error::ReleaseNotFound => {
+				"GitHub has no update information for Tern right now. Try again later.".into()
+			}
+			e => format!("Couldn't check for updates: {e}"),
+		})
 }
 
 pub async fn check(app: &AppHandle) -> Result<Option<Update>, String> {

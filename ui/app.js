@@ -1658,8 +1658,8 @@ $("set-update").addEventListener("click", async () => {
     renderStatus();
     if (update) installUpdate();
     else toast("Tern is up to date", "ok");
-  } catch {
-    toast("Couldn't check for updates. Check your internet, then try again.");
+  } catch (e) {
+    toast(e.message ?? String(e));
   } finally {
     $("set-update").disabled = false;
   }
