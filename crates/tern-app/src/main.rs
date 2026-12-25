@@ -351,6 +351,16 @@ async fn thumbnail(id: u64, large: bool, state: State<'_, AppState>) -> Result<t
 	Ok(tauri::ipc::Response::new(bytes.to_vec()))
 }
 
+// Tries the first byte, so a preview that can't load says why.
+#[tauri::command]
+async fn can_preview(id: u64, state: State<'_, AppState>) -> Result<(), String> {
+	state
+		.session
+		.call(|c| async move { c.read(id, 0, Some(1)).await })
+		.await?;
+	Ok(())
+}
+
 #[tauri::command]
 async fn pause_transfer(id: u64, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 	state.transfers.pause(&app, id).await;
@@ -497,6 +507,7 @@ fn main() {
 			pick_folder,
 			resolve_clash,
 			thumbnail,
+			can_preview,
 			pause_transfer,
 			retry_transfer,
 			clear_finished,

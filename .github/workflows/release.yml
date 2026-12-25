@@ -23,6 +23,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Without the public key the app would refuse every update after this one.
+      - name: Check the update key
+        shell: pwsh
+        run: |
+          $key = (Get-Content crates/tern-app/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
+          if (-not $key) { throw "plugins.updater.pubkey is empty in tauri.conf.json" }
       - name: Build the installer
         working-directory: crates/tern-app
         env:

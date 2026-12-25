@@ -330,7 +330,8 @@ impl Client {
 			.http
 			.get(url.clone())
 			.header(USER_AGENT, self.inner.user_agent.clone());
-		if api::is_terabox(url) {
+		// The cookie is the account; it never goes over plain http.
+		if url.scheme() == "https" && api::is_terabox(url) {
 			req = req.header(COOKIE, self.inner.cookie.clone());
 		}
 		Ok(req

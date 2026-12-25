@@ -30,7 +30,7 @@ pub fn spawn(app: AppHandle) {
 		if let Ok(root) = client.list("/").await {
 			let stale: Vec<String> = root
 				.into_iter()
-				.filter(|e| e.is_dir && e.name.starts_with("Tern self-test"))
+				.filter(|e| e.is_dir && e.path == DIR)
 				.map(|e| e.path)
 				.collect();
 			diag(&format!("selftest: removing {} leftover test folders", stale.len()));
@@ -40,7 +40,7 @@ pub fn spawn(app: AppHandle) {
 				diag(&format!("selftest: leftover delete failed: {e}"));
 			}
 		}
-		for dir in ["/", "/", DIR] {
+		for dir in ["/", "/"] {
 			let t = Instant::now();
 			match client.list(dir).await {
 				Ok(e) => diag(&format!(

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::AppState;
@@ -94,6 +94,10 @@ pub fn close(app: &AppHandle) {
 		&& let Some(window) = app.get_webview_window("main")
 		&& window.hide().is_ok()
 	{
+		// A video must not go on playing in a window nobody can see.
+		if let Err(e) = window.emit("hidden", ()) {
+			eprintln!("Tern: could not tell the window it was hidden: {e}");
+		}
 		notify(
 			app,
 			"Still transferring",

@@ -19,6 +19,12 @@ pub fn plain(e: &Error) -> String {
 			errno: -8 | 12 | 31061, ..
 		} => "An item with that name is already there.".into(),
 		Error::Api { errno: -9 | 31066, .. } => "That item is no longer on TeraBox. Refresh to see the latest.".into(),
+		// Tern's own words about a replacement that stopped partway.
+		Error::Api {
+			call: "replace",
+			errno: -1,
+			message,
+		} => message.clone(),
 		Error::Api { errno: -10, .. } => "Your TeraBox storage is full.".into(),
 		// Names the step and keeps TeraBox's own words, so an unknown code can be traced from a screenshot.
 		Error::Api { call, errno, message } => {

@@ -951,8 +951,12 @@ function quickLook(entry) {
   } else {
     const frame = el("iframe", { title: entry.name });
     frame.onload = () => ready(frame);
-    frame.src = src;
     body.replaceChildren(spinner, frame);
+    // A frame reports its own error page as loaded, so the file is tried first.
+    invoke("can_preview", { id: entry.fs_id }).then(
+      () => { if (token === lookToken) frame.src = src; },
+      (e) => failed(e.message ?? String(e)),
+    );
   }
   $("look-close").focus();
 }
@@ -1481,7 +1485,7 @@ function jobDetail(job) {
     }
     case "failed": return job.error ?? "Failed";
     case "cancelled": return "Cancelled";
-    case "paused": return `Paused · ${files}${bytes(job.done)} of ${bytes(job.total)}`;
+    case "paused": return job.total ? `Paused · ${files}${bytes(job.done)} of ${bytes(job.total)}` : "Paused";
     default: return "";
   }
 }
@@ -1717,6 +1721,7 @@ async function installUpdate() {
   renderStatus();
 }
 let installing = false;
+listen("hidden", closeLook);
 listen("update-progress", ({ payload }) => {
   $("status").hidden = false;
   $("status-extra").textContent = `${payload}%`;
