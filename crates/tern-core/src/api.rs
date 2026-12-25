@@ -53,8 +53,6 @@ fn base_name(path: &str) -> String {
 	path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-// ---- response checking ----
-
 pub(crate) fn looks_like_html(body: &str) -> bool {
 	let t = body.trim_start();
 	t.starts_with('<')
@@ -142,8 +140,6 @@ fn field_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 	v.get(key).and_then(Value::as_str)
 }
 
-// ---- quota ----
-
 pub(crate) fn quota() -> Request {
 	Request {
 		call: "quota",
@@ -160,8 +156,6 @@ pub(crate) fn parse_quota(v: &Value) -> Result<Quota, Error> {
 	let used = field_u64(v, "used").ok_or_else(|| Error::bad("quota", "no used"))?;
 	Ok(Quota { total, used })
 }
-
-// ---- list ----
 
 pub(crate) fn list(dir: &str, start: usize) -> Request {
 	Request {
@@ -223,8 +217,6 @@ fn parse_thumbs(item: &Value) -> Option<Thumbs> {
 		large: pick(["url3", "url2", "url1", "icon"])?,
 	})
 }
-
-// ---- create folder / file ----
 
 pub(crate) fn create_folder(path: &str) -> Request {
 	Request {
@@ -292,8 +284,6 @@ pub(crate) fn parse_created(
 	})
 }
 
-// ---- delete ----
-
 // Delete, rename, move and copy all go through the file manager with a JSON file list; the web client
 // sends async=2 and onnest=fail (seen 2026-12). Deleted items go to TeraBox's Recycle Bin.
 pub(crate) fn manage(call: &'static str, opera: &str, filelist: String) -> Request {
@@ -352,8 +342,6 @@ pub(crate) fn search(key: &str, page: usize) -> Request {
 }
 
 pub(crate) const SEARCH_PAGE: usize = 100;
-
-// ---- recycle bin ----
 
 pub(crate) const TRASH_PAGE: usize = 100;
 
@@ -435,8 +423,6 @@ pub(crate) fn parse_task(v: &Value) -> TaskState {
 		_ => TaskState::Unknown,
 	}
 }
-
-// ---- upload ----
 
 pub(crate) fn locate_upload_url(base: &Url) -> Result<Url, url::ParseError> {
 	let mut url = base.join("/rest/2.0/pcs/file")?;
@@ -564,8 +550,6 @@ pub(crate) fn parse_block_md5(v: &Value) -> Result<String, Error> {
 		.ok_or_else(|| Error::bad("upload", "no md5 for a block"))
 }
 
-// ---- download ----
-
 pub(crate) fn filemetas(fs_id: u64) -> Request {
 	Request {
 		call: "download link",
@@ -593,8 +577,6 @@ pub(crate) fn parse_dlink(v: &Value) -> Result<Url, Error> {
 	}
 	Ok(url)
 }
-
-// ---- session tokens ----
 
 #[derive(Default)]
 pub(crate) struct PageTokens {

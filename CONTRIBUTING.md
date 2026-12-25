@@ -18,9 +18,10 @@ The installer is built with `npx tauri build` from `crates/tern-app`.
 
 ```powershell
 cargo test --workspace
+npm run test:ui
 ```
 
-The protocol tests run against a local mock server and never contact TeraBox.
+The protocol tests run against a local mock server and never contact TeraBox. `test:ui` opens every screen in Edge with sample data.
 
 ## Code style
 

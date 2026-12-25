@@ -9,15 +9,47 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # main always finishes, so a docs push can't cancel the check of the code before it
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  markdownlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.changed.outputs.app }}
+    steps:
+      - uses: actions/checkout@v7
+      # The Windows job is the long one, so a push that only touches text skips it. Tags always run it.
+      - id: changed
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          app=true
+          if [[ $GITHUB_REF != refs/tags/* && -n $BEFORE ]] && git fetch -q --depth=1 origin "$BEFORE"; then
+            files=$(git diff --name-only "$BEFORE" HEAD)
+            grep -qvE '\.md$|^LICENSE$|^\.markdownlint\.json$|^\.editorconfig$' <<< "$files" || app=false
+          fi
+          echo "app=$app" | tee -a "$GITHUB_OUTPUT"
+      - uses: DavidAnson/markdownlint-cli2-action@v25
+        with:
+          globs: "**/*.md"
+
   rust:
+    needs: markdownlint
+    if: needs.markdownlint.outputs.app == 'true'
     # Tern is a Windows app (WebView2, the registry, Mica), so it builds and tests on Windows.
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Edge is already on the runner, and it is the engine the window runs on.
+      - run: npm run test:ui
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -31,12 +63,3 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-
-  markdown:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: DavidAnson/markdownlint-cli2-action@v25
-        with:
-          globs: "**/*.md"

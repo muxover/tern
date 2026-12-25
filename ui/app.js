@@ -34,8 +34,6 @@ const state = {
 // Asked for before anything below runs, so no event can arrive while the rest is still being set up.
 let prefs = await invoke("settings");
 
-// ---------- formatting ----------
-
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 function bytes(n) {
   if (!Number.isFinite(n) || n <= 0) return "0 B";
@@ -100,8 +98,6 @@ const isSearch = (dir) => dir.startsWith("?");
 const within = (path, dir) => path === dir || path.startsWith(`${dir === "/" ? "" : dir}/`);
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-// ---------- toasts and dialogs ----------
-
 function toast(message, kind = "error") {
   const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "i-alert" : "i-check"), el("span", { text: message }));
@@ -136,8 +132,6 @@ function dialog({ title, body, actions }) {
   });
 }
 $("scrim").addEventListener("click", () => closeDialog?.(undefined));
-
-// ---------- session ----------
 
 let offlineRetry = null;
 async function refreshStatus() {
@@ -252,8 +246,6 @@ listen("session", ({ payload }) => {
   }
 });
 
-// ---------- views ----------
-
 function setView(view) {
   app.dataset.view = view;
   for (const item of document.querySelectorAll("[data-nav]")) {
@@ -272,12 +264,13 @@ for (const item of document.querySelectorAll("[data-nav]")) {
 
 // A placeholder row shaped like a real one: icon, name, then the right-hand columns.
 function skeletonRow(i) {
+  const name = el("i");
+  // Set from here because the page's security policy blocks style attributes.
+  name.style.width = `${28 + ((i * 37) % 36)}%`;
   return el("div", { class: "row skeleton", "aria-hidden": "true" },
-    el("div", { class: "name" }, el("i", { class: "sk-icon" }), el("i", { style: `width:${28 + ((i * 37) % 36)}%` })),
+    el("div", { class: "name" }, el("i", { class: "sk-icon" }), name),
     el("i", { class: "sk-mid" }), el("i", { class: "sk-end" }));
 }
-
-// ---------- folder cache ----------
 
 // One request per folder at a time; callers share it.
 function fetchDir(dir) {
@@ -330,8 +323,6 @@ function updateFolderCount(path) {
   const cell = $("list").querySelector(`[data-index="${i}"] .col-size`);
   if (cell) cell.textContent = folderCount(path);
 }
-
-// ---------- files ----------
 
 const sameList = (a, b) =>
   a.length === b.length && a.every((x, i) => x.fs_id === b[i].fs_id && x.name === b[i].name && x.size === b[i].size && x.modified === b[i].modified);
@@ -713,8 +704,6 @@ $("clear-selection").addEventListener("click", () => {
   paintSelection();
 });
 
-// ---------- menus ----------
-
 function closeMenu() {
   $("upload-menu").hidden = true;
   $("upload").setAttribute("aria-expanded", "false");
@@ -798,8 +787,6 @@ window.addEventListener("blur", () => {
   closeContextMenu();
 });
 
-// ---------- pictures ----------
-
 // Small previews load as rows come into view, a few at a time, and are kept while the list is in use.
 const MAX_PICTURES = 600;
 const PICTURES_AT_ONCE = 4;
@@ -869,8 +856,6 @@ function dropPictures() {
   pictures.clear();
   wanted.length = 0;
 }
-
-// ---------- quick look ----------
 
 const LOOK = {
   image: ["jpg", "jpeg", "png", "gif", "webp", "bmp"],
@@ -1009,8 +994,6 @@ $("look-download").addEventListener("click", () => {
   const entry = state.view.find((e) => e.fs_id === lookAt);
   if (entry) download([entry]);
 });
-
-// ---------- actions ----------
 
 // A thin line at the top shows an action is working, if it takes longer than a blink.
 let busyCount = 0;
@@ -1246,8 +1229,6 @@ async function paste() {
   if (ok && mode === "cut") state.clip = null;
 }
 
-// ---------- trash ----------
-
 async function loadTrash() {
   const list = $("trash-list");
   const token = ++state.trashToken;
@@ -1435,8 +1416,6 @@ $("check").addEventListener("click", async () => {
   await pending;
 });
 
-// ---------- transfers ----------
-
 // Speed over the last 20 seconds. TeraBox takes each file in 4 MB pieces and its speed swings,
 // so a short window makes the number jump.
 const SPEED_WINDOW = 20000;
@@ -1604,15 +1583,11 @@ window.addEventListener("focus", () => {
   refreshStatus();
 });
 
-// ---------- upload speed ----------
-
 const SPEEDS = [0, 1, 2, 3, 4, 8, 16];
 const speedLabel = (mbps) => (mbps ? `${mbps} Mbps` : "No Limit");
 for (const id of ["upload-speed", "set-speed"]) {
   $(id).addEventListener("click", (e) => choose(e, SPEEDS, prefs.uploadMbps, speedLabel, (uploadMbps) => savePrefs({ uploadMbps })));
 }
-
-// ---------- settings ----------
 
 const THEMES = ["system", "light", "dark"];
 const themeLabel = (t) => ({ system: "Follow Windows", light: "Light", dark: "Dark" })[t];
@@ -1671,8 +1646,6 @@ localStorage.removeItem("uploadMbps");
 if (SPEEDS.includes(oldSpeed) && oldSpeed) savePrefs({ uploadMbps: oldSpeed });
 renderPrefs();
 
-// ---------- names already taken ----------
-
 let clashOpen = false;
 async function askClash(id) {
   const job = state.jobs.find((j) => j.id === id);
@@ -1700,8 +1673,6 @@ function askNextClash() {
   askClash(job.id).then(askNextClash);
 }
 
-// ---------- updates ----------
-
 async function installUpdate() {
   if (!update || !$("dialog").hidden) return;
   const ok = await dialog({
@@ -1728,8 +1699,6 @@ listen("update-progress", ({ payload }) => {
   $("status-bar").hidden = false;
   $("status-fill").style.transform = `scaleX(${payload / 100})`;
 });
-
-// ---------- status ----------
 
 // One place in the sidebar says what Tern is doing: offline, transferring, paused, failed, or an update.
 let update = null;
@@ -1797,8 +1766,6 @@ setInterval(() => {
   if (state.jobs.some((j) => j.direction === "upload" && j.state === "running")) refreshStorageSoon();
 }, 30000);
 
-// ---------- drag and drop ----------
-
 webview.onDragDropEvent(({ payload }) => {
   const canDrop = app.dataset.view === "files" && !isSearch(state.dir);
   if (payload.type === "enter" || payload.type === "over") {
@@ -1815,8 +1782,6 @@ webview.onDragDropEvent(({ payload }) => {
     $("drop-overlay").hidden = true;
   }
 });
-
-// ---------- window ----------
 
 $("wc-min").addEventListener("click", () => appWindow.minimize());
 $("wc-max").addEventListener("click", () => appWindow.toggleMaximize());

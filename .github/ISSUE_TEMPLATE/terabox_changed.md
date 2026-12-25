@@ -1,7 +1,7 @@
 ---
 name: TeraBox changed something
 about: Something that worked stopped working, with no change on your side
-labels: protocol
+labels: bug
 ---
 
 ## What stopped working

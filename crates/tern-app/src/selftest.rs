@@ -291,7 +291,7 @@ fn noise(x: &mut u64, len: usize) -> Vec<u8> {
 		.collect()
 }
 
-// v0.2.0: parallel ranges, reads for quick look, and TeraBox's thumbnails.
+// Parallel ranges, reads for quick look, and TeraBox's thumbnails.
 async fn look_and_ranges(client: &tern_core::Client, tmp: &std::path::Path, x: &mut u64) {
 	let data = noise(x, 20 * 1024 * 1024 + 5);
 	let local = tmp.join("ranges.bin");

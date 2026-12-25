@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Big downloads come in parallel ranges.
 - Thumbnails in the file list, and Quick Look for images, PDFs and video.
 - A choice of Replace, Keep Both or Skip when an upload's name is taken by a different file.
-- A tray icon while transferring with the window closed, and a notification when a long transfer ends.
-- A Settings page: download folder, files at once, upload speed, closing, notifications and theme.
+- A tray icon while transferring with the window closed.
+- A notification when a long transfer ends.
+- A Settings page for downloads, files at once, upload speed, closing, notifications and theme.
 - A light and a dark theme that can be set apart from Windows.
 - Updates installed from inside the app, with their signature checked first.
 
@@ -28,7 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
-- Uploads failing with "need verify" (error 4000023) until Tern was reopened. Tern now reloads its tokens and tries again, and stops the batch with a clear message if TeraBox still asks.
+- Uploads failing with "need verify" (error 4000023) until Tern was reopened.
+- An upload batch stops with a clear message when TeraBox still asks to verify after a retry.
 - Uploads failing with error 31233 are tried again by themselves.
 - Cancelling a paused download left its `.tern-part` file behind.
 - Clear Finished also removed paused transfers.

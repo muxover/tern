@@ -97,8 +97,6 @@ fn test_bytes(len: usize) -> Vec<u8> {
 	(0..len).map(|i| (i % 251) as u8).collect()
 }
 
-// ---- sign-in ----
-
 #[tokio::test]
 async fn tokens_from_template_data_and_new_domain() {
 	let server = MockServer::start().await;
@@ -249,8 +247,6 @@ fn credentials_debug_hides_cookie() {
 	let shown = format!("{:?}", creds());
 	assert!(!shown.contains("SECRETCOOKIEVALUE123"));
 }
-
-// ---- calls ----
 
 #[tokio::test]
 async fn quota_sends_session_and_common_params() {
@@ -415,8 +411,6 @@ async fn delete_polls_async_task() {
 		.await;
 	client.delete(&["/x".to_string()]).await.expect("delete");
 }
-
-// ---- upload ----
 
 struct BlockMd5s(Vec<String>);
 impl Respond for BlockMd5s {
@@ -608,8 +602,6 @@ async fn upload_cancel_stops_between_blocks() {
 	assert!(requests_to(&server, "/rest/2.0/pcs/superfile2").await.len() <= 4);
 }
 
-// ---- download ----
-
 async fn mount_dlink(server: &MockServer, fs_id: u64) {
 	Mock::given(path("/api/filemetas"))
 		.and(query_param("dlink", "1"))
@@ -703,8 +695,6 @@ async fn download_never_overwrites() {
 	assert!(requests_to(&server, "/api/filemetas").await.is_empty());
 }
 
-// ---- diagnostics ----
-
 #[tokio::test]
 async fn check_never_leaks_secrets() {
 	let (server, client) = connected().await;
@@ -752,8 +742,6 @@ async fn part_of_another_file_is_not_resumed() {
 		.expect("download");
 	assert_eq!(std::fs::read(&local).expect("read"), data);
 }
-
-// ---- ranged downloads ----
 
 const BIG: usize = 40 * 1024 * 1024 + 123;
 
