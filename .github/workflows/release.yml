@@ -25,7 +25,26 @@ jobs:
       - run: npm ci
       - name: Build the installer
         working-directory: crates/tern-app
-        run: npx tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        # The updater signature is asked for here only, so a local build needs no key.
+        run: npx tauri build --config updater.conf.json
+      - name: Write the update feed
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $setup = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+          $feed = [ordered]@{
+            version = $tag.TrimStart('v')
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = @{ "windows-x86_64" = [ordered]@{
+              signature = (Get-Content "$($setup[0].FullName).sig" -Raw).Trim()
+              url = "https://github.com/${{ github.repository }}/releases/download/$tag/$($setup[0].Name)"
+            } }
+          }
+          $feed | ConvertTo-Json -Depth 5 | Set-Content target/release/bundle/latest.json
       - name: Read the release notes
         id: notes
         shell: pwsh
@@ -44,4 +63,6 @@ jobs:
           name: ${{ steps.notes.outputs.name }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
-          files: target/release/bundle/nsis/*-setup.exe
+          files: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/latest.json

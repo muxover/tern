@@ -12,7 +12,7 @@
 
 ---
 
-Tern is a small Windows app for your TeraBox storage. You sign in on TeraBox's own page, then browse, upload and download in a plain window with no ads and nothing running in the background. It is not made by TeraBox and is not affiliated with it.
+Tern is a small Windows app for your TeraBox storage. You sign in on TeraBox's own page, then browse, upload and download in a plain window with no ads. It runs only while its window is open or a transfer is finishing. It is not made by TeraBox and is not affiliated with it.
 
 ---
 
@@ -22,18 +22,25 @@ Tern is a small Windows app for your TeraBox storage. You sign in on TeraBox's o
 - Upload files and whole folders, or drop them on the window. Files already on TeraBox with the same name and size are skipped.
 - Download files and folders. A different file with the same name on your PC is never overwritten; the download gets `name (1).ext` instead.
 - Pause, resume, cancel and retry transfers. A paused download continues inside the file it stopped in.
+- Transfers survive closing Tern, a crash or a restart, and continue the next time it opens.
+- Big downloads come over several connections at once.
+- Quick Look for images, PDFs and video with Space or a double-click, and thumbnails in the list.
+- When an upload's name is taken by a different file, Tern asks: Replace, Keep Both or Skip. Replace moves the old file to Trash only after the new one has arrived.
+- Closing the window during a transfer keeps it going in the tray, and Tern closes itself at the end. A notification says when a long transfer ends.
 - Upload speed limit, so a big upload leaves room for browsing and calls on a slow line.
 - New Folder, Rename, Move To, Copy To, and Cut, Copy and Paste between folders.
 - Trash: deleted items stay restorable for 10 days, with Restore, Delete Forever and Empty Trash.
 - Connection Check that tests each step of talking to TeraBox and copies a report.
-- Keyboard shortcuts: F2 rename, Delete, Ctrl+X/C/V, Ctrl+A, F5, Alt+arrows, Ctrl+Shift+N.
+- Keyboard shortcuts: Space quick look, F2 rename, Delete, Ctrl+X/C/V, Ctrl+A, F5, Alt+arrows, Ctrl+Shift+N.
+- Settings for the download folder, files at once, upload speed, closing, notifications and a light or dark theme.
+- Updates from inside the app, checked against a signing key before they are installed.
 - Follows the Windows accent color, with Mica on Windows 11. Layouts adapt down to a 720 by 480 window.
 
 ---
 
 ## Installation
 
-Download `Tern_0.1.0_x64-setup.exe` from the [latest release](https://github.com/muxover/tern/releases/latest) and run it. It installs for your user only, so it needs no administrator rights.
+Download `Tern_0.2.0_x64-setup.exe` from the [latest release](https://github.com/muxover/tern/releases/latest) and run it. It installs for your user only, so it needs no administrator rights.
 
 The installer is not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
 
@@ -45,10 +52,11 @@ Tern needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime, which Wind
 
 - You sign in on TeraBox's real sign-in page inside a Tern window. Tern never sees or stores your password.
 - TeraBox's sign-in cookies are kept by the WebView2 browser profile in `%LOCALAPPDATA%\com.muxover.tern`, encrypted by Windows the same way Edge keeps its cookies. Tern keeps no other copy.
-- Tern talks to TeraBox's servers to do what you ask, and to `api.github.com` once a day to check for a new Tern version. That check sends nothing about you, your account or your files.
+- Tern talks to TeraBox's servers to do what you ask, and to `github.com` once a day to check for a new Tern version, and to download it when you choose Install. That check sends nothing about you, your account or your files.
 - There is no telemetry, no analytics and no ads.
-- Your upload speed setting is stored on your PC.
-- Sign Out deletes the cookies and everything else in Tern's browser profile.
+- Your settings and the list of unfinished transfers are stored on your PC, in the same folder. The list holds file names and folder paths, never cookies or passwords.
+- Thumbnails and Quick Look load from TeraBox when you view them. Tern does not save them as files of its own.
+- Sign Out deletes the cookies, everything else in Tern's browser profile and the list of transfers. Your settings stay.
 
 ---
 
@@ -56,7 +64,7 @@ Tern needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime, which Wind
 
 - TeraBox has no public API. Tern uses the same calls as TeraBox's website, and they can change without notice. When something stops working, see [docs/PROTOCOL.md](docs/PROTOCOL.md) and open an issue.
 - A paused or interrupted upload sends the file it was on again from the start. Files that finished stay finished.
-- The transfer list is cleared when Tern closes.
+- Quick Look plays what Windows' own web engine can play: MP4, WebM and most MOV files, not MKV or AVI.
 - Windows only.
 
 ---

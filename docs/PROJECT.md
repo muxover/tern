@@ -1,6 +1,6 @@
 # Tern project
 
-Tern is an unofficial, ad-free Windows client for TeraBox. It is for people who keep files on TeraBox and want a plain desktop app for them: no ads, no upsell screens, nothing running in the background. The [README](../README.md) covers installing and using it.
+Tern is an unofficial, ad-free Windows client for TeraBox. It is for people who keep files on TeraBox and want a plain desktop app for them: no ads, no upsell screens, nothing left running when the work is done. The [README](../README.md) covers installing and using it.
 
 ## What it's for
 
@@ -8,7 +8,7 @@ Tern does the everyday work with a TeraBox drive well: browse, upload, download,
 
 - It never risks a file. Nothing on your PC is overwritten, and nothing on TeraBox is deleted without going through the Trash or a clear warning.
 - It says what is happening. Progress, failures and the reason for them are shown in plain words, never as raw error codes alone.
-- It stays out of the way. It runs only while its window is open and sends nothing except what you ask it to do.
+- It stays out of the way. It runs only while its window is open or a transfer is finishing, and sends nothing except what you ask it to do.
 
 What Tern will never do: show ads, collect analytics, store your password, or upload anything you did not choose.
 
@@ -20,6 +20,11 @@ TeraBox has no public API. Tern speaks the same HTTP calls as TeraBox's website,
 - **Sessions.** When TeraBox answers as if the session were gone, Tern first reconnects with the cookies it has and only shows the sign-in page if TeraBox confirms you are signed out.
 - **Uploads.** Each file is hashed in 4 MB blocks, announced to TeraBox, sent block by block (three at a time, two files at a time), then committed. A block that fails is retried; a file whose content TeraBox already has is added without sending it.
 - **Downloads.** Each file is written to a `.tern-part` file named after the TeraBox file id, then renamed when complete. A resumed download is only appended when the server continues exactly where the part ends.
+- **Big downloads.** A file of 16 MB or more is fetched in 8 MB ranges, four at a time. A small `-map` file beside the part records which bytes are on disk, and is only written after they are. A server that ignores ranges gets one plain request instead.
+- **The queue.** Unfinished transfers are saved to `queue.json` whenever one changes state, and start again once the saved session connects. After a fresh sign-in they wait for Resume, because the account may be a different one.
+- **Replace.** The new file is uploaded under a spare name first. Then the old one goes to the Trash and the new one takes its name.
+- **"Need verify".** TeraBox answers this (error 4000023) for a stale token and for a pending captcha. Tern reloads the tokens once and tries again; if it repeats, the whole batch stops with a message.
+- **Quick Look.** The window reads a file through Tern in small pieces, so a video plays without being downloaded first.
 - **Safety of names.** A download never replaces a different file. A same-size file under the name, or under a numbered copy from an earlier run, counts as already downloaded.
 
 ## What it does
@@ -29,14 +34,19 @@ TeraBox has no public API. Tern speaks the same HTTP calls as TeraBox's website,
 - Upload files and folders, by picker or drag and drop, skipping files already there.
 - Download files and folders.
 - Pause, resume, cancel and retry transfers, and limit upload speed.
+- Continue transfers after closing, a crash or a restart.
+- Thumbnails, and Quick Look for images, PDFs and video.
+- Replace, Keep Both or Skip when an upload's name is taken.
+- A tray icon while transferring with the window closed, and a notification when a long transfer ends.
+- Settings: download folder, files at once, upload speed, closing, notifications and theme.
 - New Folder, Rename, Move To, Copy To, and Cut, Copy and Paste.
 - Trash with Restore, Delete Forever and Empty Trash.
 - Connection Check with a copyable report.
-- A status card for transfers, offline state and new versions, and a daily check for new releases.
+- A status card for transfers, offline state and new versions, and a daily check for new releases, installed from inside the app.
 
 ## Privacy
 
-Tern contacts two places: TeraBox's servers, to do what you ask, and `api.github.com` once a day, to see whether a newer Tern exists. The update check sends no account or file information. There is no telemetry. Sign-in cookies live in the WebView2 profile at `%LOCALAPPDATA%\com.muxover.tern`, and Sign Out clears it.
+Tern contacts two places: TeraBox's servers, to do what you ask, and `github.com` once a day, to see whether a newer Tern exists, and again to download it when you choose Install. The update check sends no account or file information, and an update is installed only if its signature matches the key built into Tern. There is no telemetry. Sign-in cookies live in the WebView2 profile at `%LOCALAPPDATA%\com.muxover.tern`, and Sign Out clears it. The same folder holds `settings.json` and `queue.json`, the list of unfinished transfers with their file names and paths; Sign Out empties the list.
 
 ## How it's built
 
@@ -49,20 +59,12 @@ Tern contacts two places: TeraBox's servers, to do what you ask, and `api.github
 
 | Version | Date | Notes |
 |---------|------|-------|
+| v0.2.0 | RELEASE-DATE | [It remembers](../release-notes/v0.2.0.md) |
 | v0.1.0 | 2026-12-04 | [First flight](../release-notes/v0.1.0.md) |
 
 The full history is in the [CHANGELOG](../CHANGELOG.md).
 
 ## Roadmap
-
-### v0.2.0
-
-- Transfers that survive closing the app and resume on the next start.
-- Faster downloads in parallel ranges.
-- Image thumbnails and a quick look for images, PDFs and video.
-- A choice when an upload's name is taken: skip, keep both or replace.
-- A tray icon while transferring, and a notification when a big job ends.
-- A small Settings page, a light theme, and automatic updates.
 
 ### v0.3.0
 

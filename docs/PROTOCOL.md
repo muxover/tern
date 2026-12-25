@@ -39,7 +39,7 @@ Sent on every API call:
 app_id=250528&web=1&channel=dubox&clienttype=0&jsToken=<jsToken>
 ```
 
-Responses are JSON with `errno`. `0` means success. Anything else is an error; `-6` and `errno` values in the 9000 range generally mean the session is gone (unconfirmed). A response that is HTML instead of JSON means the session or `jsToken` was rejected.
+Responses are JSON with `errno`. `0` means success. Anything else is an error; `-6` and `errno` values in the 9000 range generally mean the session is gone (unconfirmed). `4000023` ("need verify") means a stale `jsToken` or a captcha waiting on the website; fresh tokens fix the first (seen). A response that is HTML instead of JSON means the session or `jsToken` was rejected.
 
 ## Calls
 
@@ -52,6 +52,7 @@ Responses are JSON with `errno`. `0` means success. Anything else is an error; `
 `GET /api/list?dir=<path>&order=name&desc=0&start=<n>&limit=<n>&showempty=1`
 
 - `list[]`: `fs_id`, `path`, `server_filename`, `size`, `isdir` (0 or 1), `server_mtime`, `category`.
+- `thumbs`: for images and some videos, the same picture in growing sizes as `icon`, `url1`, `url2`, `url3`. Signed links, no cookies needed (unconfirmed).
 - Page with `start` and `limit` (the web client uses `limit=500`). A page shorter than `limit` is the last one.
 
 ### Create a folder (seen)
@@ -95,12 +96,14 @@ Files are cut into 4 MiB blocks (4,194,304 bytes; the last one may be shorter). 
    &isdir=0&rtype=<n>&target_path=<parent dir>&local_mtime=<unix seconds>
    ```
 
-   `rtype` decides what happens when the name exists: `1` keeps both by renaming the new file (the web client's default), `3` overwrites (unconfirmed). Tern checks the folder listing first and skips files that already exist with the same size, so it sends `rtype=1`.
+   `rtype` decides what happens when the name exists: `1` keeps both by renaming the new file (the web client's default), `3` overwrites (unconfirmed). Tern checks the folder listing first and skips files that already exist with the same size, so it sends `rtype=1`. To replace a file it uploads the new one this way too, then deletes the old one and renames.
+
+Error `31233` on some uploads has no known cause; sending the file again works (seen).
 
 ### Download (seen)
 
 1. **Get a download link.** `GET /api/filemetas?dlink=1&fsids=["<fs_id>"]` returns `info[]` with `dlink` for each file.
-2. **Fetch the link** with the same cookies and `User-Agent`. It answers byte ranges (`Range: bytes=<from>-`), so an interrupted download continues from its partial file. Links expire after a few hours (unconfirmed); get a fresh one for each attempt.
+2. **Fetch the link** with the same cookies and `User-Agent`. It answers byte ranges (`Range: bytes=<from>-`), so an interrupted download continues from its partial file, and a big one can be fetched in several ranges at once. Links expire after a few hours (unconfirmed); get a fresh one for each attempt.
 
 The web client also has `/api/download`, which needs a signature computed by code the server sends (`/api/home/info` returns `sign1`, `sign2` as JavaScript source, `sign3`, `timestamp`). Tern does not run server-sent code and does not use it.
 

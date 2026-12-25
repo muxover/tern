@@ -373,15 +373,15 @@ async fn clear_finished(app: AppHandle, state: State<'_, AppState>) -> Result<()
 struct Platform {
 	accent: Option<String>,
 	mica: bool,
-	version: &'static str,
+	version: String,
 }
 
 #[tauri::command]
-fn platform() -> Platform {
+fn platform(app: AppHandle) -> Platform {
 	Platform {
 		accent: accent::system_accent(),
 		mica: accent::has_mica(),
-		version: env!("CARGO_PKG_VERSION"),
+		version: app.package_info().version.to_string(),
 	}
 }
 

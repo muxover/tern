@@ -531,7 +531,8 @@ impl Transfers {
 				this.emit(&app, true);
 			});
 		}
-		if started.elapsed() >= BIG_JOB && !crate::desktop::in_front(app) {
+		let unseen = state == JobState::Failed && crate::desktop::hidden(app);
+		if unseen || (started.elapsed() >= BIG_JOB && !crate::desktop::in_front(app)) {
 			let title = match (state, &work) {
 				(JobState::Done, Work::Upload { .. }) => Some("Upload finished"),
 				(JobState::Done, Work::Download { .. }) => Some("Download finished"),

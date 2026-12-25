@@ -1,5 +1,5 @@
 // Debug builds only: TERN_SELFTEST=1 runs one round trip against the signed-in account and logs
-// timings and errors (never tokens) to %TEMP%\tern-signin.log. It works inside /Tern self-test and removes it.
+// timings and errors (never tokens) to %TEMP%\tern-selftest.log. It works inside /Tern self-test and removes it.
 use std::time::Instant;
 
 use tauri::{AppHandle, Manager};
@@ -129,6 +129,9 @@ pub fn spawn(app: AppHandle) {
 				Err(e) => diag(&format!("selftest: download failed: {e}")),
 			}
 		}
+		look_and_ranges(&client, &tmp, &mut x).await;
+		replace(&app, &state, &client, &tmp).await;
+
 		// The real transfer path: a folder of small files and one larger, as a person would upload them.
 		let folder = tmp.join("Batch");
 		if let Err(e) = std::fs::create_dir_all(&folder) {
@@ -275,6 +278,116 @@ pub fn spawn(app: AppHandle) {
 		let _ = std::fs::remove_dir_all(&tmp);
 		diag("selftest: done");
 	});
+}
+
+fn noise(x: &mut u64, len: usize) -> Vec<u8> {
+	(0..len)
+		.map(|_| {
+			*x ^= *x << 13;
+			*x ^= *x >> 7;
+			*x ^= *x << 17;
+			*x as u8
+		})
+		.collect()
+}
+
+// v0.2.0: parallel ranges, reads for quick look, and TeraBox's thumbnails.
+async fn look_and_ranges(client: &tern_core::Client, tmp: &std::path::Path, x: &mut u64) {
+	let data = noise(x, 20 * 1024 * 1024 + 5);
+	let local = tmp.join("ranges.bin");
+	let _ = std::fs::write(&local, &data);
+	let icon = include_bytes!("../icons/128x128@2x.png");
+	let picture = tmp.join("picture.png");
+	let _ = std::fs::write(&picture, icon);
+	for file in [&local, &picture] {
+		let name = file.file_name().unwrap_or_default().to_string_lossy();
+		if let Err(e) = client
+			.upload(file, &format!("{DIR}/{name}"), &Quiet, &Cancel::default())
+			.await
+		{
+			diag(&format!("FAIL {name} upload: {e}"));
+			return;
+		}
+	}
+	let list = match client.list(DIR).await {
+		Ok(list) => list,
+		Err(e) => return diag(&format!("FAIL list: {e}")),
+	};
+	if let Some(entry) = list.iter().find(|e| e.name == "ranges.bin") {
+		let back = tmp.join("ranges-back.bin");
+		let t = Instant::now();
+		match client.download(entry, &back, &Quiet, &Cancel::default()).await {
+			Ok(()) => {
+				let same = std::fs::read(&back).is_ok_and(|b| b == data);
+				let word = if same { "ok  " } else { "FAIL" };
+				diag(&format!(
+					"{word} ranged download, 20 MB in {} ms, identical: {same}",
+					t.elapsed().as_millis()
+				));
+			}
+			Err(e) => diag(&format!("FAIL ranged download: {e}")),
+		}
+		match client.read(entry.fs_id, 1000, Some(3000)).await {
+			Ok((part, total)) if part[..] == data[1000..3000] && total == data.len() as u64 => {
+				diag("ok   quick look read");
+			}
+			Ok((part, total)) => diag(&format!("FAIL quick look read: {} bytes of {total}", part.len())),
+			Err(e) => diag(&format!("FAIL quick look read: {e}")),
+		}
+	} else {
+		diag("FAIL ranges.bin is not in the folder");
+	}
+	match list
+		.iter()
+		.find(|e| e.name == "picture.png")
+		.and_then(|e| e.thumbs.as_ref())
+	{
+		Some(thumbs) => match client.thumbnail(&thumbs.small).await {
+			Ok(b) => diag(&format!("ok   thumbnail, {} bytes", b.len())),
+			Err(e) => diag(&format!("FAIL thumbnail: {e}")),
+		},
+		None => diag("FAIL thumbnail: the listing has none for a new picture"),
+	}
+}
+
+async fn replace(app: &AppHandle, state: &crate::AppState, client: &tern_core::Client, tmp: &std::path::Path) {
+	let file = tmp.join("replace.txt");
+	for text in ["old", "the new text"] {
+		let _ = std::fs::write(&file, text);
+		state.transfers.upload(app, vec![file.clone()], DIR.to_string()).await;
+		let start = Instant::now();
+		while start.elapsed().as_secs() < 90 {
+			tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+			let line = match state.transfers.snapshot().await.last() {
+				Some(job) => serde_json::to_value(job).unwrap_or_default(),
+				None => break,
+			};
+			match line["state"].as_str() {
+				Some("asking") => {
+					let id = line["id"].as_u64().unwrap_or_default();
+					state.transfers.resolve(app, id, crate::transfers::Clash::Replace);
+				}
+				Some("failed") => {
+					diag(&format!("FAIL replace: {}", line["error"]));
+					break;
+				}
+				Some("done") => break,
+				_ => {}
+			}
+		}
+	}
+	match client.list(DIR).await {
+		Ok(list) => {
+			let found: Vec<_> = list
+				.iter()
+				.filter(|e| e.name.starts_with("replace"))
+				.map(|e| (e.name.as_str(), e.size))
+				.collect();
+			let word = if found == [("replace.txt", 12)] { "ok  " } else { "FAIL" };
+			diag(&format!("{word} replace, folder has {found:?}"));
+		}
+		Err(e) => diag(&format!("FAIL replace: {e}")),
+	}
 }
 
 // Debug builds only: the self-test writes its findings to %TEMP%\tern-selftest.log.
