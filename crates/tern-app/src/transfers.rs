@@ -1080,9 +1080,12 @@ impl Ctx<'_> {
 				}
 				Err(e) if fatal(&e) => {
 					// After a cancel the others stop by themselves; a replacement under way always gets to its end.
-					while (matches!(e, Error::Cancelled) || self.swapping.load(Ordering::SeqCst) > 0)
-						&& results.next().await.is_some()
-					{}
+					loop {
+						let wait = matches!(e, Error::Cancelled) || self.swapping.load(Ordering::SeqCst) > 0;
+						if !wait || results.next().await.is_none() {
+							break;
+						}
+					}
 					return Err(e);
 				}
 				// Counted as failed only once the retry pass has had its go.

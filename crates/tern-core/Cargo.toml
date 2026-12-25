@@ -4,6 +4,7 @@ description = "TeraBox web protocol client used by Tern"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 bytes = "1"
